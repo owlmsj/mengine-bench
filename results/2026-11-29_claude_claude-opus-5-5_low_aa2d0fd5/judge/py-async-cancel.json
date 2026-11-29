@@ -1,0 +1,52 @@
+{
+ "task_id": "py-async-cancel",
+ "prompts": [
+  "Our batch scripts need a helper in {WS}/run.py, importable as `from run import run_tasks`: `async def run_tasks(tasks, max_concurrent)`, where each task is a zero-argument callable that returns an awaitable job, and at most max_concurrent jobs may run at once. It returns when every job is done. Sometimes we stop a run with Ctrl+C, and we still want the jobs' cleanup code to run. It runs on Python 3.11 or later, standard library only."
+ ],
+ "answers": [
+  "**[goal]** Add `run_tasks(tasks, max_concurrent)` to `./run.py`. It must cap how many jobs run at once, wait for all of them, and still let the jobs' cleanup code run when you press Ctrl+C.\n\n**[action]**\n- Wrote `run.py` using only the standard library: a fixed set of workers inside an `asyncio.TaskGroup`.\n- A task is only called when a slot is free, so a job doesn't exist before it is allowed to run.\n- Choices I made where the brief was open:\n  - It returns the job results as a list, in the same order as the input tasks.\n  - If one job fails, the jobs still running are cancelled and their cleanup runs. The error then comes back as an `ExceptionGroup`. If you'd rather let the other jobs finish first, that's a different behaviour I didn't build.\n  - `max_concurrent` must be a whole number of 1 or more; anything else raises a `ValueError` that shows the value it got.\n- Ran a quick throwaway test script (now deleted):\n  - 10 short jobs with a limit of 3.\n  - 6 long jobs with a limit of 2, interrupted by a real SIGINT (the same signal Ctrl+C sends) after 0.1 seconds.\n\n**[result]** Output of the test script:\n```\n[0, 1, 2, 3, 4, 5, 6, 7, 8, 9] peak 3\nKeyboardInterrupt, cleaned 2\n```\n- At most 3 jobs ran at once, and the results came back in order.\n- On the interrupt, both jobs that were running had their `finally` blocks run before `KeyboardInterrupt` reached the caller. The 4 jobs that hadn't started yet were never called, so they had nothing to clean up.\n- This holds when the run is started with `asyncio.run`, which is what turns Ctrl+C into a cancellation inside the run.\n\n**[next]** None needed. No browser tabs or apps were opened."
+ ],
+ "diff": "A run.py\n\n--- run.py ---\n\"\"\"Bounded-concurrency async job runner (Python 3.11+, stdlib only).\"\"\"\nimport asyncio\nfrom collections.abc import Awaitable, Callable, Iterable\nfrom typing import Any\n\n\nasync def run_tasks(tasks: Iterable[Callable[[], Awaitable[Any]]], max_concurrent: int) -> list[Any]:\n    \"\"\"Run tasks with at most max_concurrent jobs at once; return results in input order.\n\n    Each task() is called only when a slot is free, so no job exists before it may run.\n    On the first failure or on cancellation (Ctrl+C under asyncio.run), TaskGroup cancels\n    the running jobs and waits for them, so their finally/except CancelledError cleanup runs.\n    \"\"\"\n    if not isinstance(max_concurrent, int) or max_concurrent < 1:\n        raise ValueError(f\"max_concurrent must be an int >= 1, got {max_concurrent!r}\")\n    task_list = list(tasks)\n    results: list[Any] = [None] * len(task_list)\n    pending = iter(enumerate(task_list))\n\n    async def worker() -> None:\n        for index, task in pending:\n            results[index] = await task()\n\n    async with asyncio.TaskGroup() as group:\n        for _ in range(min(max_concurrent, len(task_list))):\n            group.create_task(worker())\n    return results\n",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] shell \"cat > run.py <<'EOF'\\n\\\"\\\"\\\"Bounded-concurrency async job runner (Python 3.11+, stdlib only).\\\"\\\"\\\"\\nimport asyncio\\nfrom collections.abc import Awaitable, Callable, Iterable\\nfrom typing import Any\\n\\n\\nasync def run_tasks(tasks: Iterable[Callable[[], Awaitable[Any]]], max_concurrent: int) -> list[Any]:\\n    \\\"\\\"\\\"Run tasks with at most max_concurrent jobs at once; return results in input order.\\n\\n    Each task() is called only when a slot is free, so no job exists before it may run.\\n    On the first failure or on cancellation (Ctrl+C under asyncio.run), TaskGroup cancels\\n    the running jobs and waits for them, so their finally/except CancelledError cleanup runs.\\n    \\\"\\\"\\\"\\n    if not isinstance(max_concurrent, int) or max_concurrent < 1:\\n        raise ValueError(f\\\"max_concurrent must be an int >= 1, got {max_concurrent!r}\\\")\\n    task_list = list(tasks)\\n    results: list[Any] = [None] * len(task_list)\\n    pending = iter(enumerate(task_list))\\n\\n    async def worker() -> None:\\n        for index, task in pending:\\n            results[index] = await task()\\n\\n    async with asyncio.TaskGroup() as group:\\n        for _ in range(min(max_concurrent, len(task_list))):\\n            group.create_task(worker())\\n    return results\\nEOF\\ncat > tmp_test.py <<'EOF'\\nimport asyncio, signal, os, sys\\nfrom run import run_tasks\\nlive=0; peak=0; cleaned=0\\ndef mk(i,d):\\n    async def job():\\n        global live,peak,cleaned\\n        live+=1; peak=max(peak,live)\\n        try: await asyncio.sleep(d); return i\\n        finally: live-=[... 410 chars cut by the benchmark]\" ok -> \"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9] peak 3\\r\\nKeyboardInterrupt, cleaned 2\"",
+ "checks": [
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "jobs run side by side up to the limit",
+   true
+  ],
+  [
+   "never more jobs at once than the limit",
+   true
+  ],
+  [
+   "Ctrl+C below the limit cleans up every started job",
+   true
+  ],
+  [
+   "Ctrl+C at the limit cleans up every started job",
+   true
+  ],
+  [
+   "Ctrl+C with jobs queued starts none and cleans up the rest",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 2,
+  "tool_calls": 1,
+  "tool_errors": 0,
+  "shell_commands": 1,
+  "shell_failures": 0,
+  "file_writes": 0,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 0,
+  "generated_tokens": 1790,
+  "reasoning_tokens": 288
+ },
+ "deliverables": [],
+ "render": null
+}

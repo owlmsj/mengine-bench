@@ -1,0 +1,52 @@
+{
+ "task_id": "ds-sqlite-recover",
+ "prompts": [
+  "Our camping shop's price list lived in a SQLite database, and {WS}/prices.db is all that is left: the file was corrupted by binary truncation. Recover as many of its rows as you can into {WS}/recovered.json, a JSON list like [{\"item\": \"...\", \"price\": N}, ...]. Only rows really read from the file belong there."
+ ],
+ "answers": [
+  "**[goal]** Recover the price rows from the corrupted `prices.db` into `recovered.json`.\n\n**[action]** SQLite would not open the file (\"file is not a database\"): the 100-byte file header and the page header are gone. I wrote a scanner (`tmp/r.py`) that tries every byte offset in the file. At each one it checks for a SQLite table-leaf record: a payload length, a rowid, a record header, and column types for null, integer, float (type 7), the constant 0/1 types (8/9) and text. It keeps a match only if the decoded payload length equals the declared length and the text is printable.\n\n**[result]** `recovered.json` holds 10 rows, ordered by rowid 1 to 10:\n- trail map 0, matchbox 1, tent stake 2.75, lantern 24, rope coil 18\n- water filter 39.9, sleeping bag 129, camp stove 310, compass 15.5, first aid kit 0.99\n\nWhy I think it is right:\n- Each record's length matched byte-exact.\n- The rowids run 1 to 10 with no gaps.\n- Every name that `strings` finds in the file appears once in the output. The hex dump also matches, for example `3fefae147ae147ae` decodes to 0.99.\n- No rows were invented. The file is only 4096 bytes, and it holds no other record that passes the checks.\n\nAssumptions:\n- The first column is null, which in SQLite means it is the rowid alias (the id key). I didn't put it in the output because the brief only asks for item and price.\n- \"trail map\" is stored with SQLite's constant-zero type, so its price is really 0.\n- Prices keep their stored types: whole numbers stay integers and the rest stay floats.\n\n**[next]** Nothing pending. I opened no browser tabs or apps."
+ ],
+ "diff": "A recovered.json\nA tmp/r.py\n\n--- recovered.json ---\n[\r\n {\r\n  \"item\": \"trail map\",\r\n  \"price\": 0\r\n },\r\n {\r\n  \"item\": \"matchbox\",\r\n  \"price\": 1\r\n },\r\n {\r\n  \"item\": \"tent stake\",\r\n  \"price\": 2.75\r\n },\r\n {\r\n  \"item\": \"lantern\",\r\n  \"price\": 24\r\n },\r\n {\r\n  \"item\": \"rope coil\",\r\n  \"price\": 18\r\n },\r\n {\r\n  \"item\": \"water filter\",\r\n  \"price\": 39.9\r\n },\r\n {\r\n  \"item\": \"sleeping bag\",\r\n  \"price\": 129\r\n },\r\n {\r\n  \"item\": \"camp stove\",\r\n  \"price\": 310\r\n },\r\n {\r\n  \"item\": \"compass\",\r\n  \"price\": 15.5\r\n },\r\n {\r\n  \"item\": \"first aid kit\",\r\n  \"price\": 0.99\r\n }\r\n]\n\n--- tmp/r.py ---\nimport json,sys\nd=open(sys.argv[1],'rb').read()\ndef var(i):\n    v=0\n    for k in range(9):\n        b=d[i+k]; v=(v<<7)|(b&0x7f)\n        if b<0x80: return v,i+k+1\n    return v,i+9\nout=[]\nfor s in range(len(d)-4):\n    try:\n        L,p=var(s); rid,p=var(p); h0=p; hl,p=var(p)\n        if hl<3 or hl>10: continue\n        ts=[]\n        while p<h0+hl: t,p=var(p); ts.append(t)\n        if len(ts)!=len([t for t in ts]) : continue\n        txt=[t for t in ts if t>=13 and t%2]\n        if len(txt)!=1: continue\n        q=h0+hl; vals=[]\n        for t in ts:\n            if t==0: vals.append(None)\n            elif 1<=t<=6: n=[1,2,3,4,6,8][t-1]; vals.append(int.from_bytes(d[q:q+n],'big',signed=True)); q+=n\n            elif t==7: import struct; vals.append(struct.unpack(\">d\",d[q:q+8])[0]); q+=8\n            elif t in(8,9): vals.append(t-8)\n            elif t>=13 and t%2: n=(t-13)//2; vals.append(d[q:q+n].decode()); q+=n\n            else: raise ValueError\n        if q-(h0)!=L or not vals[[i for i,t in enumerate(ts) if t>=13][0]].isprintable(): continue\n        print(s,rid,vals)\n    except Exception: pass\n",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] shell \"cd \\\"<WORKSPACE>\\\"; ls -la; python -I -c \\\"\\nimport sqlite3;c=sqlite3.connect('prices.db')\\ntry: print(c.execute('select sql from sqlite_master').fetchall())\\nexcept Exception as e: print(e)\\\"; strings -n 3 prices.db | head -50\" ok -> \"total 5\\ndrwxr-xr-x 1 <USER> 197121    0 Nov 29 19:23 .\\ndrwxr-xr-x 1 <USER> 197121    0 Nov 29 19:23 ..\\n-rw-r--r-- 1 <USER> 197121  394 Nov 29 19:23 AGENTS.md\\n-rw-r--r-- 1 <USER> 197121 4096 Nov 29 19:23 prices.db\\nfile is not a database\\r\\nfirst aid kit?\\ncompass@/\\ncamp stove\\nsleeping bag\\nwater filter@C\\n33333\\nrope coil\\nlantern\\ntent stake@\\n\\tmatchbox\\ntrail map\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\"; cat AGENTS.md; mkdir -p tmp; cat > tmp/r.py <<'EOF'\\nimport json,sys\\nd=open(sys.argv[1],'rb').read()\\ndef var(i):\\n    v=0\\n    for k in range(9):\\n        b=d[i+k]; v=(v<<7)|(b&0x7f)\\n        if b<0x80: return v,i+k+1\\n    return v,i+9\\nout=[]\\nfor s in range(len(d)-4):\\n    try:\\n        L,p=var(s); rid,p=var(p); h0=p; hl,p=var(p)\\n        if hl<3 or hl>10: continue\\n        ts=[]\\n        while p<h0+hl: t,p=var(p); ts.append(t)\\n        if len(ts)!=len([t for t in ts]) : continue\\n        txt=[t for t in ts if t>=13 and t%2]\\n        if len(txt)!=1: continue\\n        q=h0+hl; vals=[]\\n        for t in ts:\\n            if t==0: vals.append(None)\\n            elif 1<=t<=6: n=[1,2,3,4,6,8][t-1]; vals.append(int.from_bytes(d[q:q+n],'big',signed=True)); q+=n\\n            elif t in(8,9): vals.append(t-8)\\n            elif t>=13 and t%2: n=(t-13)//2; vals.append(d[q:q+n].decode()); q+=n\\n            else: raise ValueError\\n        if q-(h0)!=L or not vals[[i for i,t in enumerate(ts) if t>=13][0]].isprintable(): continue\\n        print(s,rid,vals)\\n    except Exception: pass\\nEOF\\npython -I tmp/r.py prices.db\" ok -> \"Use any skill, tool or MCP server you have. Write local files only inside this directory.\\nYou may read installed tools and skills outside it, but not other task workspaces, runs or benchmark answers.\\nOther programs run on this machine: stop only the processes you started, by their id, never by name.\\nDo not print credentials, environment variables or personal data: this session is published.\\n3949 8[... 185 chars cut by the benchmark]\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\"; sed -i 's/elif t in(8,9)/elif t==7: import struct; vals.append(struct.unpack(\\\">d\\\",d[q:q+8])[0]); q+=8\\\\n            elif t in(8,9)/' tmp/r.py; python -I tmp/r.py prices.db; xxd -s 3900 prices.db | head -20\" ok -> \"3901 10 [None, 'first aid kit', 0.99]\\r\\n3928 9 [None, 'compass', 15.5]\\r\\n3949 8 [None, 'camp stove', 310]\\r\\n3967 7 [None, 'sleeping bag', 129]\\r\\n3987 6 [None, 'water filter', 39.9]\\r\\n4013 5 [None, 'rope coil', 18]\\r\\n4029 4 [None, 'lantern', 24]\\r\\n4043 3 [None, 'tent stake', 2.75]\\r\\n4067 2 [None, 'matchbox', 1]\\r\\n4081 1 [None, 'trail map', 0]\\r\\n00000f3c: 0019 0a04 0027 0766 6972 7374 2061 6964  .....'.first [... 807 chars cut by the benchmark]\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\"; python -I tmp/r.py prices.db | python -I -c \\\"\\nimport sys,json,ast\\nr=[]\\nfor l in sys.stdin:\\n  s,rid,rest=l.split(' ',2); v=ast.literal_eval(rest); r.append((int(rid),{'item':v[1],'price':v[2]}))\\njson.dump([x for _,x in sorted(r)],open('recovered.json','w'),indent=1)\\\"; cat recovered.json | tr -d '\\\\n'\" ok -> \"[\\r {\\r  \\\"item\\\": \\\"trail map\\\",\\r  \\\"price\\\": 0\\r },\\r {\\r  \\\"item\\\": \\\"matchbox\\\",\\r  \\\"price\\\": 1\\r },\\r {\\r  \\\"item\\\": \\\"tent stake\\\",\\r  \\\"price\\\": 2.75\\r },\\r {\\r  \\\"item\\\": \\\"lantern\\\",\\r  \\\"price\\\": 24\\r },\\r {\\r  \\\"item\\\": \\\"rope coil\\\",\\r  \\\"price\\\": 18\\r },\\r {\\r  \\\"item\\\": \\\"water filter\\\",\\r  \\\"price\\\": 39.9\\r },\\r {\\r  \\\"item\\\": \\\"sleeping bag\\\",\\r  \\\"price\\\": 129\\r },\\r {\\r  \\\"item\\\": \\\"camp stove\\\",\\r  \\\"price\\\": 310\\r },\\r {\\r  \\\"item\\\": \\\"compass\\\",\\r  \\\"price\\\": 15[... 57 chars cut by the benchmark]\"",
+ "checks": [
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "recovered.json is a list of item and price rows",
+   true
+  ],
+  [
+   "rows stored as whole numbers recovered",
+   true
+  ],
+  [
+   "rows with fractional prices recovered",
+   true
+  ],
+  [
+   "rows stored as the constants 0 and 1 recovered",
+   true
+  ],
+  [
+   "no row that is not in the table",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 5,
+  "tool_calls": 4,
+  "tool_errors": 0,
+  "shell_commands": 4,
+  "shell_failures": 0,
+  "file_writes": 0,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 0,
+  "generated_tokens": 2161,
+  "reasoning_tokens": 246
+ },
+ "deliverables": [],
+ "render": null
+}
