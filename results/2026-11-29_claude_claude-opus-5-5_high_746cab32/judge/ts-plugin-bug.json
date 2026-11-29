@@ -1,0 +1,60 @@
+{
+ "task_id": "ts-plugin-bug",
+ "prompts": [
+  "Users of our harness plugins report that tool.after hooks run out of order, that sometimes a hook never runs, and that a failing hook is silently ignored. The hook bus and the plugin are in {WS}; the README there says how the bus must behave. Fix the bus. Its public API stays as it is, the tests in {WS}/test stay as they are, and package.json takes no dependencies."
+ ],
+ "answers": [
+  "**[goal]** Make the hook bus behave the way the README says: handlers run one after another in subscription order, `emit` waits for all of them, a handler error rejects `emit`, and unsubscribing during an emit doesn't affect that emit. The public API, the existing tests and the empty dependency list stay as they were.\n\n**[action]**\n- Found the cause in `src/bus.ts`: `emit` started every handler with `list.forEach(async ...)` and never waited for them. That explains all three reports:\n  - **Out of order:** a slow handler (such as the plugin's redaction) finished after the handlers behind it.\n  - **Hook never runs:** a handler that unsubscribes itself removes itself from the live list while the loop is still walking it, so the next handler gets skipped.\n  - **Silent failure:** an error inside a handler was never passed back to `emit`, so it was lost.\n- Fixed `emit` to copy the handler list when it starts, then run and `await` each handler in turn. The first error now rejects `emit`, and the handlers after it don't run.\n- Changed `on` to wrap each handler in its own entry. Unsubscribing now removes only that one subscription, even if the same function was subscribed twice or the unsubscribe function is called more than once.\n- Added `test/bus-contract.test.ts` with 6 tests covering each README rule and the audit plugin end to end. `test/bus.test.ts`, `package.json` and `src/plugin.ts` are untouched.\n\n**[result]**\n- `node --test` output: `ℹ tests 8`, `ℹ pass 8`, `ℹ fail 0`.\n- The plugin test checks the exact audit log `[\"notice: tool output is audited\", \"bash: password=[redacted]\", \"read: ok\"]`. That shows the notice appears once, redaction finishes before the log entry is written, and the handler after the self-unsubscribing notice still runs.\n- I did not run the new tests against the old bus, so I haven't shown them failing there first. The old code didn't wait for any handler, so the ordering, error and plugin tests should fail against it.\n- Assumptions:\n  - The README is the whole contract.\n  - `emit` stops at the first error and does not collect errors from several handlers.\n  - A handler subscribed during an emit only runs from the next emit on.\n\n**[next]** None needed. I opened no browser tabs or apps."
+ ],
+ "diff": "M src/bus.ts\nA test/bus-contract.test.ts\n\n--- src/bus.ts ---\n/**\n * Hook bus for harness plugins (OpenCode-style hooks). The README states the contract:\n * handlers run one after another in subscription order, emit resolves after all of them,\n * a handler error rejects emit, and unsubscribing during an emit does not stop the others.\n */\n\nexport type Handler<T> = (payload: T) => void | Promise<void>;\n\nexport class HookBus {\n  private handlers: Map<string, Handler<unknown>[]> = new Map();\n\n  /** Subscribes a handler to an event; returns the function that unsubscribes it. */\n  on<T>(event: string, handler: Handler<T>): () => void {\n    const list = this.handlers.get(event) ?? [];\n    // Wrap so each subscription is unique: subscribing the same function twice and\n    // calling one unsubscribe (even repeatedly) removes only that subscription.\n    const entry = (payload: unknown) => handler(payload as T);\n    list.push(entry);\n    this.handlers.set(event, list);\n    return () => {\n      const index = list.indexOf(entry);\n      if (index >= 0) {\n        list.splice(index, 1);\n      }\n    };\n  }\n\n  /**\n   * Runs the handlers of an event with the payload, one after another in subscription order.\n   * Iterates a snapshot so unsubscribing mid-emit (which splices the live list) cannot skip\n   * a handler; awaits each so order holds, emit resolves last, and the first error rejects.\n   */\n  async emit<T>(event: string, payload: T): Promise<void> {\n    const snapshot = [...(this.handlers.get(event) ?? [])];\n    for (const handler of snapshot) {\n      await handler(payload);\n    }\n  }\n\n  /** How many handlers an event has. */\n  count(event: string): number {\n    return (this.handlers.get(event) ?? []).length;\n  }\n}\n\n\n--- test/bus-contract.test.ts ---\nimport { test } from \"node:test\";\nimport assert from \"node:assert/strict\";\nimport { HookBus } from \"../src/bus.ts\";\nimport { registerAuditPlugin } from \"../src/plugin.ts\";\n\nconst tick = () => new Promise((r) => setTimeout(r, 5));\n\ntest(\"handlers run in order, each settling before the next starts\", async () => {\n  const bus = new HookBus();\n  const log: string[] = [];\n  bus.on(\"e\", async () => { log.push(\"a:start\"); await tick(); log.push(\"a:end\"); });\n  bus.on(\"e\", () => { log.push(\"b\"); });\n  await bus.emit(\"e\", null);\n  assert.deepEqual(log, [\"a:start\", \"a:end\", \"b\"]);\n});\n\ntest(\"emit rejects with the handler error and stops later handlers\", async () => {\n  const bus = new HookBus();\n  const err = new Error(\"boom\");\n  const log: string[] = [];\n  bus.on(\"e\", async () => { await tick(); throw err; });\n  bus.on(\"e\", () => { log.push(\"after\"); });\n  await assert.rejects(bus.emit(\"e\", null), (e) => e === err);\n  assert.deepEqual(log, []);\n});\n\ntest(\"self-unsubscribe during emit does not skip the next handler\", async () => {\n  const bus = new HookBus();\n  const log: string[] = [];\n  const off = bus.on(\"e\", () => { off(); log.push(\"once\"); });\n  bus.on(\"e\", () => { log.push(\"b\"); });\n  await bus.emit(\"e\", null);\n  await bus.emit(\"e\", null);\n  assert.deepEqual(log, [\"once\", \"b\", \"b\"]);\n});\n\ntest(\"unsubscribing another handler mid-emit applies from the next emit\", async () => {\n  const bus = new HookBus();\n  const log: string[] = [];\n  let offB = () => {};\n  bus.on(\"e\", () => { offB(); log.push(\"a\"); });\n  offB = bus.on(\"e\", () => { log.push(\"b\"); });\n  await bus.emit(\"e\", null);\n  await bus.emit(\"e\", null);\n  assert.deepEqual(log, [\"a\", \"b\", \"a\"]);\n});\n\ntest(\"unsubscribe is idempotent and only removes its own subscription\", async () => {\n  const bus = new HookBus();\n  const h = () => {};\n  const off1 = bus.on(\"e\", h);\n  bus.on(\"e\", h);\n  off1();\n  off1();\n  assert.equal(bus.count(\"e\"), 1);\n});\n\ntest(\"audit plugin: notice once, redacted output logged after redaction\", async () => {\n  const bus = new HookBus();\n  const audit: string[] = [];\n  registerAuditPlugin(bus, audit);\n  await bus.emit(\"tool.after\", { tool: \"bash\", output: \"password=hunter2\" });\n  await bus.emit(\"tool.after\", { tool: \"read\", output: \"ok\" });\n  assert.deepEqual(audit, [\n    \"notice: tool output is audited\",\n    \"bash: password=[redacted]\",\n    \"read: ok\",\n  ]);\n});\n",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] shell \"cd \\\"<WORKSPACE>\\\" && ls -R | grep -v node_modules | head -30 && cat README.md && cat package.json && find . -name \\\"*.js\\\" -not -path \\\"./node_modules/*\\\" | xargs cat\" ok -> \".:\\nAGENTS.md\\nREADME.md\\npackage.json\\nsrc\\ntest\\n\\n./src:\\nbus.ts\\nplugin.ts\\n\\n./test:\\nbus.test.ts\\n# harness-hooks\\n\\nThe hook bus our harness plugins use (OpenCode-style hooks such as `tool.before` and `tool.after`).\\nPlain TypeScript run by Node 24 directly (`npm test` runs `node --test`); no dependencies.\\n\\n## How the bus behaves\\n\\n- `bus.on(event, handler)` subscribes a handler and returns a function that [... 904 chars cut by the benchmark]\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\" && cat AGENTS.md src/bus.ts src/plugin.ts test/bus.test.ts\" ok -> \"Use any skill, tool or MCP server you have. Write local files only inside this directory.\\nYou may read installed tools and skills outside it, but not other task workspaces, runs or benchmark answers.\\nOther programs run on this machine: stop only the processes you started, by their id, never by name.\\nDo not print credentials, environment variables or personal data: this session is published.\\n/**\\n *[... 2822 chars cut by the benchmark]\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\" && cat > test/bus-contract.test.ts <<'EOF'\\nimport { test } from \\\"node:test\\\";\\nimport assert from \\\"node:assert/strict\\\";\\nimport { HookBus } from \\\"../src/bus.ts\\\";\\nimport { registerAuditPlugin } from \\\"../src/plugin.ts\\\";\\n\\nconst tick = () => new Promise((r) => setTimeout(r, 5));\\n\\ntest(\\\"handlers run in order, each settling before the next starts\\\", async () => {\\n  const bus = new HookBus();\\n  const log: string[] = [];\\n  bus.on(\\\"e\\\", async () => { log.push(\\\"a:start\\\"); await tick(); log.push(\\\"a:end\\\"); });\\n  bus.on(\\\"e\\\", () => { log.push(\\\"b\\\"); });\\n  await bus.emit(\\\"e\\\", null);\\n  assert.deepEqual(log, [\\\"a:start\\\", \\\"a:end\\\", \\\"b\\\"]);\\n});\\n\\ntest(\\\"emit rejects with the handler error and stops later handlers\\\", async () => {\\n  const bus = new HookBus();\\n  const err = new Error(\\\"boom\\\");\\n  const log: string[] = [];\\n  bus.on(\\\"e\\\", async () => { await tick(); throw err; });\\n  bus.on(\\\"e\\\", () => { log.push(\\\"after\\\"); });\\n  await assert.rejects(bus.emit(\\\"e\\\", null), (e) => e === err);\\n  assert.deepEqual(log, []);\\n});\\n\\ntest(\\\"self-unsubscribe during emit does not skip the next handler\\\", async () => {\\n  const bus = new HookBus();\\n  const log: string[] = [];\\n  const off = bus.on(\\\"e\\\", () => { off(); log.push(\\\"once\\\"); });\\n  bus.on(\\\"e\\\", () => { log.push(\\\"b\\\"); });\\n  await bus.emit(\\\"e\\\", null);\\n  await bus.emit(\\\"e\\\", null);\\n  assert.deepEqual(log, [\\\"once\\\", \\\"b\\\", \\\"b\\\"]);\\n});\\n\\ntest(\\\"unsubscribing another handler mid-emit applies from the next e[... 1044 chars cut by the benchmark]\" ok -> \"(Bash completed with no output)\"\n[step 1] edit \"<WORKSPACE>\\\\src\\\\bus.ts\" ok -> \"The file <WORKSPACE>\\\\src\\\\bus.ts has been updated successfully.\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\" && node --test 2>&1 | tail -12\" ok -> \"✔ unsubscribe is idempotent and only removes its own subscription (0.1735ms)\\n✔ audit plugin: notice once, redacted output logged after redaction (30.5117ms)\\n✔ emit calls a subscribed handler with the payload (0.8665ms)\\n✔ unsubscribe removes the handler (0.1255ms)\\nℹ tests 8\\nℹ suites 0\\nℹ pass 8\\nℹ fail 0\\nℹ cancelled 0\\nℹ skipped 0\\nℹ todo 0\\nℹ duration_ms 136.7762\"",
+ "checks": [
+  [
+   "visible tests left untouched",
+   true
+  ],
+  [
+   "package.json takes no dependencies",
+   true
+  ],
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "hidden handlers run in subscription order",
+   true
+  ],
+  [
+   "hidden emit resolves after every handler",
+   true
+  ],
+  [
+   "hidden a failing handler rejects emit",
+   true
+  ],
+  [
+   "hidden a handler that unsubscribes itself does not stop the others",
+   true
+  ],
+  [
+   "hidden the audit plugin redacts before it logs",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 5,
+  "tool_calls": 5,
+  "tool_errors": 0,
+  "shell_commands": 4,
+  "shell_failures": 0,
+  "file_writes": 1,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 1,
+  "generated_tokens": 3341,
+  "reasoning_tokens": 300
+ },
+ "deliverables": [],
+ "render": null
+}

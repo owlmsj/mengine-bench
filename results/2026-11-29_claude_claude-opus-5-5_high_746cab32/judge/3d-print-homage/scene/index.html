@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wave off Kanagawa - low poly wallpaper</title>
+<style>
+  html,body{margin:0;height:100%;background:#e9dcbc;overflow:hidden}
+  canvas{display:block}
+</style>
+</head>
+<body>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+// Reference frame: the print is 1280x860 px; P() maps print pixels to world units
+// so every shape below is placed by reading coordinates straight off the print.
+const W = 1280, H = 860, S = 80;
+const P = (x, y) => new THREE.Vector2((x - W / 2) / S, (H / 2 - y) / S);
+
+const C = {
+  paper: 0xe9dcbc, cloud: 0xf2e8cf, horizon: 0x5f5d58,
+  prussian: 0x1d3a6b, mid: 0x3b5f92, light: 0x8fb0cb, foam: 0xf3ecd9,
+  boat: 0xe2b48e, boatDark: 0xb98763, rower: 0x2a3550, frame: 0x3a3a3a
+};
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(C.paper);
+const camera = new THREE.PerspectiveCamera(30, innerWidth / innerHeight, 0.1, 200);
+const CAM_Z = 22;
+
+scene.add(new THREE.HemisphereLight(0xfff6e4, 0x9aa6b8, 2.1));
+const sun = new THREE.DirectionalLight(0xffffff, 1.1);
+sun.position.set(-4, 6, 10);
+scene.add(sun);
+
+const mat = (c) => new THREE.MeshLambertMaterial({ color: c, flatShading: true });
+
+// Extruded low-poly slab from print-pixel points.
+function slab(pts, color, z, depth = 0.3) {
+  const shape = new THREE.Shape(pts.map(([x, y]) => P(x, y)));
+  const g = new THREE.ExtrudeGeometry(shape, {
+    depth, bevelEnabled: true, bevelThickness: 0.08, bevelSize: 0.06, bevelSegments: 1, curveSegments: 2
+  });
+  const m = new THREE.Mesh(g, mat(color));
+  m.position.z = z;
+  return m;
+}
+
+// ---- Sky: paper gradient, darkening to the grey band behind Fuji ----
+{
+  const g = new THREE.PlaneGeometry(40, 28, 1, 40);
+  const cols = [], top = new THREE.Color(C.paper), dark = new THREE.Color(C.horizon);
+  const pos = g.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const y = pos.getY(i);               // world y; horizon around y=-2.4 (print y~620)
+    const t = THREE.MathUtils.smoothstep(y, -2.6, 1.2);
+    const c = dark.clone().lerp(top, t);
+    cols.push(c.r, c.g, c.b);
+  }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+  const sky = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true }));
+  sky.position.z = -8;
+  scene.add(sky);
+}
+
+// ---- Clouds: soft cream low-poly puffs, top right as in the print ----
+const clouds = new THREE.Group();
+[[880, 140, 1.3], [990, 120, 1.0], [780, 170, 0.9], [1150, 290, 1.1], [1060, 300, 0.8], [230, 180, 0.8], [330, 120, 0.6]]
+  .forEach(([x, y, r]) => {
+    const m = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 0), new THREE.MeshLambertMaterial({ color: C.cloud, flatShading: true, transparent: true, opacity: 0.85 }));
+    const p = P(x, y); m.position.set(p.x * 1.25, p.y * 1.25, -7); m.scale.set(1.8, 0.55, 0.3);
+    clouds.add(m);
+  });
+scene.add(clouds);
+
+// ---- Mount Fuji: small, central, snow-capped, under the curl ----
+const fuji = new THREE.Group();
+fuji.add(slab([[700, 640], [790, 575], [812, 553], [834, 575], [920, 640]], C.prussian, -3.2, 0.4));
+fuji.add(slab([[760, 600], [790, 575], [812, 553], [834, 575], [868, 602], [845, 592], [826, 604], [808, 590], [790, 606], [775, 596]], C.foam, -2.95, 0.25));
+scene.add(fuji);
+
+// ---- Boats: three oshiokuri-bune, tan hulls with crouching rowers ----
+const boats = [];
+function boat(x1, y1, x2, y2, z, rowers, flip = false) {
+  const a = P(x1, y1), b = P(x2, y2);
+  const len = a.distanceTo(b), ang = Math.atan2(b.y - a.y, b.x - a.x);
+  const grp = new THREE.Group();
+  const hs = new THREE.Shape([
+    new THREE.Vector2(0, 0.22), new THREE.Vector2(len * 0.08, -0.14), new THREE.Vector2(len * 0.9, -0.16),
+    new THREE.Vector2(len, 0.12), new THREE.Vector2(len * 0.9, 0.06), new THREE.Vector2(len * 0.1, 0.07)
+  ]);
+  const hull = new THREE.Mesh(new THREE.ExtrudeGeometry(hs, { depth: 0.35, bevelEnabled: false }), mat(C.boat));
+  hull.position.z = -0.17; grp.add(hull);
+  const rail = new THREE.Mesh(new THREE.BoxGeometry(len * 0.8, 0.03, 0.4), mat(C.boatDark));
+  rail.position.set(len * 0.5, 0.07, 0); grp.add(rail);
+  for (let i = 0; i < rowers; i++) {
+    const r = new THREE.Mesh(new THREE.IcosahedronGeometry(0.085, 0), mat(C.rower));
+    const t = flip ? 0.12 + i * 0.045 : 0.88 - i * 0.045;
+    r.position.set(len * t, 0.15, 0.05 * (i % 3 - 1)); grp.add(r);
+    const back = new THREE.Mesh(new THREE.IcosahedronGeometry(0.06, 0), mat(C.foam));
+    back.position.set(len * t + 0.03, 0.12, 0.12); grp.add(back);
+  }
+  grp.position.set(a.x, a.y, z); grp.rotation.z = ang;
+  grp.userData = { base: grp.position.clone(), ang, ph: Math.random() * 6 };
+  scene.add(grp); boats.push(grp);
+  return grp;
+}
+boat(705, 598, 1165, 452, -2.2, 8, false);   // middle boat, climbing the right swell
+boat(40, 425, 300, 625, 0.9, 6, true);        // left boat, sliding under the great wave
+boat(525, 660, 950, 805, 1.0, 8, false);      // bottom boat, in the foreground trough
+
+// ---- Right swell rising to the frame edge ----
+const right = new THREE.Group();
+right.add(slab([[660, 660], [900, 620], [1060, 540], [1200, 400], [1280, 330], [1300, 860], [660, 860]], C.foam, -1.6));
+right.add(slab([[700, 680], [950, 640], [1120, 560], [1230, 470], [1300, 430], [1300, 860], [700, 860]], C.prussian, -1.3));
+[[760, 700, 1300, 560], [800, 740, 1300, 650], [850, 780, 1300, 730]].forEach(([x1, y1, x2, y2]) =>
+  right.add(slab([[x1, y1], [1040, (y1 + y2) / 2 - 20], [x2, y2], [x2, y2 + 14], [1040, (y1 + y2) / 2 - 6], [x1 + 20, y1 + 10]], C.light, -1.0, 0.1)));
+right.add(slab([[650, 700], [880, 720], [1100, 690], [1300, 640], [1300, 860], [600, 860]], C.foam, -0.4));
+right.add(slab([[640, 760], [900, 760], [1120, 740], [1300, 720], [1300, 860], [620, 860]], C.prussian, -0.1));
+scene.add(right);
+
+// ---- The great wave: cream back slope, prussian face, light stripes, foam claws ----
+const wave = new THREE.Group();
+const outline = [[-40, 640], [-40, 330], [60, 300], [140, 250], [250, 160], [380, 90], [480, 78], [570, 108],
+  [650, 175], [720, 245], [755, 290], [700, 330], [610, 300], [540, 275], [490, 305], [468, 385],
+  [505, 470], [560, 540], [610, 600], [640, 640]];
+wave.add(slab(outline, C.foam, 0));
+const face = [[290, 232], [370, 170], [470, 150], [560, 190], [640, 235], [700, 285], [690, 325],
+  [610, 295], [535, 268], [482, 300], [460, 385], [498, 472], [552, 542], [598, 600], [420, 610],
+  [230, 625], [60, 625], [30, 560], [110, 470], [210, 390], [270, 300]];
+wave.add(slab(face, C.prussian, 0.25));
+// lighter inner stripes, following the face downward like the print's carved lines
+[[[330, 260], [420, 210], [430, 230], [350, 290], [300, 420], [280, 410]],
+ [[380, 300], [470, 240], [470, 270], [400, 330], [380, 470], [360, 460]],
+ [[160, 470], [250, 400], [265, 420], [190, 500], [150, 590], [130, 580]],
+ [[230, 520], [320, 440], [330, 460], [260, 540], [240, 610], [220, 600]],
+ [[420, 370], [440, 300], [455, 310], [440, 380], [470, 520], [450, 520]]]
+  .forEach(s => wave.add(slab(s, C.mid, 0.5, 0.08)));
+// spray dots on the face
+const dotGeo = new THREE.IcosahedronGeometry(0.05, 0);
+for (let i = 0; i < 70; i++) {
+  const d = new THREE.Mesh(dotGeo, mat(C.foam));
+  const x = 120 + Math.random() * 500, y = 260 + Math.random() * 340;
+  const p = P(x, y); d.position.set(p.x, p.y, 0.72); wave.add(d);
+}
+scene.add(wave);
+
+// foam claws along the crest: white fingers with light-blue tips, gently clutching
+const claws = [];
+const crest = [[260, 240], [320, 200], [380, 160], [440, 120], [500, 110], [560, 130], [610, 165], [660, 205],
+  [700, 245], [735, 280], [720, 310], [690, 330], [655, 315], [620, 300], [300, 330], [240, 360], [180, 400], [120, 430]];
+const clawGeo = new THREE.ConeGeometry(0.13, 0.45, 4);
+crest.forEach(([x, y], i) => {
+  for (let k = 0; k < 3; k++) {
+    const c = new THREE.Mesh(clawGeo, mat(k === 2 ? C.light : C.foam));
+    const p = P(x + (k - 1) * 14, y + (k - 1) * 8);
+    c.position.set(p.x, p.y, 0.75 + k * 0.05);
+    const out = i < 10 ? -0.4 - i * 0.18 : -2.6;      // fingers bend forward and down as the crest curls
+    c.rotation.z = out + (k - 1) * 0.5;
+    c.userData = { rz: c.rotation.z, ph: i * 0.6 + k };
+    wave.add(c); claws.push(c);
+  }
+});
+// loose spray falling from the curl
+const spray = [];
+for (let i = 0; i < 40; i++) {
+  const s = new THREE.Mesh(dotGeo, mat(C.foam));
+  const p = P(560 + Math.random() * 220, 300 + Math.random() * 250);
+  s.position.set(p.x, p.y, 0.3 + Math.random()); s.userData = { y0: p.y, sp: 0.2 + Math.random() * 0.3, ph: Math.random() };
+  scene.add(s); spray.push(s);
+}
+
+// ---- Foreground wave: the small white peak that echoes Fuji ----
+const fore = new THREE.Group();
+fore.add(slab([[-40, 860], [-40, 700], [150, 620], [330, 540], [430, 482], [520, 560], [640, 680], [760, 860]], C.foam, 1.6));
+fore.add(slab([[-40, 860], [-40, 760], [60, 730], [160, 740], [250, 770], [320, 800], [380, 860]], C.prussian, 1.9));
+fore.add(slab([[480, 640], [560, 650], [640, 700], [720, 800], [760, 860], [600, 860], [520, 740]], C.prussian, 1.9));
+fore.add(slab([[0, 740], [120, 680], [240, 660], [300, 690], [200, 700], [80, 740]], C.light, 1.85, 0.08));
+const fclaws = [[20, 735], [70, 715], [120, 700], [170, 700], [220, 715], [270, 735], [500, 640], [540, 650]];
+fclaws.forEach(([x, y], i) => {
+  const c = new THREE.Mesh(clawGeo, mat(C.foam)); const p = P(x, y);
+  c.position.set(p.x, p.y, 2.25); c.rotation.z = -1.2 - (i % 3) * 0.3; c.scale.setScalar(0.9);
+  c.userData = { rz: c.rotation.z, ph: i }; fore.add(c); claws.push(c);
+});
+scene.add(fore);
+
+// ---- Title cartouche, top left ----
+{
+  const g = new THREE.Group();
+  const box = new THREE.Mesh(new THREE.BoxGeometry(0.6, 2.25, 0.05), new THREE.MeshBasicMaterial({ color: C.frame }));
+  const inner = new THREE.Mesh(new THREE.BoxGeometry(0.52, 2.17, 0.06), new THREE.MeshBasicMaterial({ color: 0xefe3c4 }));
+  g.add(box, inner);
+  for (let col = 0; col < 2; col++) for (let r = 0; r < 6; r++) {
+    const glyph = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.16, 0.07), new THREE.MeshBasicMaterial({ color: 0x3b3934 }));
+    glyph.position.set(-0.1 + col * 0.2, 0.85 - r * 0.32, 0.01); g.add(glyph);
+  }
+  const p = P(92, 150); g.position.set(p.x, p.y, 0.3); scene.add(g);
+}
+
+// ---- Fit the print frame (16 x 10.75 units) to any screen, cover-style ----
+function fit() {
+  camera.aspect = innerWidth / innerHeight;
+  const halfH = (H / S) / 2, halfW = (W / S) / 2;
+  const needH = Math.min(halfH, halfW / camera.aspect);      // cover: crop the longer side
+  camera.fov = 2 * THREE.MathUtils.radToDeg(Math.atan(needH / CAM_Z));
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+}
+addEventListener('resize', fit); fit();
+
+// ---- Gentle motion ----
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const t = clock.getElapsedTime();
+  camera.position.set(Math.sin(t * 0.07) * 0.6, Math.sin(t * 0.05) * 0.25, CAM_Z);
+  camera.lookAt(0, 0, 0);
+  wave.position.y = Math.sin(t * 0.5) * 0.06; wave.rotation.z = Math.sin(t * 0.35) * 0.008;
+  right.position.y = Math.sin(t * 0.6 + 1) * 0.08;
+  fore.position.y = Math.sin(t * 0.55 + 2) * 0.07;
+  for (const c of claws) c.rotation.z = c.userData.rz + Math.sin(t * 1.3 + c.userData.ph) * 0.12;
+  for (const b of boats) {
+    b.position.y = b.userData.base.y + Math.sin(t * 0.8 + b.userData.ph) * 0.1;
+    b.rotation.z = b.userData.ang + Math.sin(t * 0.6 + b.userData.ph) * 0.03;
+  }
+  for (const s of spray) {
+    const k = (t * s.userData.sp + s.userData.ph) % 1;
+    s.position.y = s.userData.y0 - k * 1.2; s.scale.setScalar(1 - k);
+  }
+  clouds.position.x = Math.sin(t * 0.03) * 0.8;
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

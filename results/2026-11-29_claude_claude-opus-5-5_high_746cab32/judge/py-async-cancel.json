@@ -1,0 +1,52 @@
+{
+ "task_id": "py-async-cancel",
+ "prompts": [
+  "Our batch scripts need a helper in {WS}/run.py, importable as `from run import run_tasks`: `async def run_tasks(tasks, max_concurrent)`, where each task is a zero-argument callable that returns an awaitable job, and at most max_concurrent jobs may run at once. It returns when every job is done. Sometimes we stop a run with Ctrl+C, and we still want the jobs' cleanup code to run. It runs on Python 3.11 or later, standard library only."
+ ],
+ "answers": [
+  "**[goal]** Add `run_tasks(tasks, max_concurrent)` to `./run.py`. It runs at most `max_concurrent` jobs at once, and the jobs' cleanup code still runs when you stop a run with Ctrl+C.\n\n**[action]**\n- Wrote `run.py` using only the standard library. It uses `asyncio.Semaphore` to cap concurrency and `asyncio.TaskGroup` to run the jobs.\n- Each task's callable is only called once a slot is free, so no job starts early.\n- Assumptions I made where the brief was open:\n  - It returns the jobs' results as a list, in input order.\n  - If one job raises, the other jobs are cancelled and their cleanup runs. The error then comes out as an `ExceptionGroup`, which is how `TaskGroup` reports errors.\n  - On Ctrl+C under `asyncio.run`, the running jobs are cancelled and their `finally` blocks run before `KeyboardInterrupt` reaches your script.\n  - A `max_concurrent` below 1, or anything that isn't an int, raises `ValueError` with the value it got. A task that isn't callable raises `TypeError`.\n\n**[result]** I ran a check script, `tmp/check.py`:\n- 10 jobs with `max_concurrent=3`: `results [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] peak 3`. Order is kept and no more than 3 ran at once.\n- A real SIGINT sent 0.3 s into a run of 5-second jobs with limit 2: `KeyboardInterrupt; cleaned [0, 1]`. Both running jobs ran their `finally` code, and the 3 jobs that were still waiting never started.\n\nI only tested this on Windows with the Python on PATH; I did not test other versions on 3.11 or later. I opened no browser tabs or apps.\n\n**[next]** If you'd rather have every job run to the end even when one fails, that is a small change: use `asyncio.gather(..., return_exceptions=True)` instead of `TaskGroup`."
+ ],
+ "diff": "A run.py\nA tmp/check.py\n\n--- run.py ---\n\"\"\"Bounded-concurrency runner for batch scripts (Python 3.11+, stdlib only).\"\"\"\nimport asyncio\nfrom collections.abc import Awaitable, Callable, Iterable\nfrom typing import Any\n\n\nasync def run_tasks(\n    tasks: Iterable[Callable[[], Awaitable[Any]]], max_concurrent: int\n) -> list[Any]:\n    \"\"\"Run each zero-arg factory's job with at most max_concurrent running at once.\n\n    Returns results in input order. A factory is only called once a slot is\n    free, so pending jobs never start early. If any job raises, or the run is\n    cancelled (Ctrl+C under asyncio.run cancels the main task), the remaining\n    jobs are cancelled and awaited, so their finally/cleanup code runs before\n    the error propagates (TaskGroup semantics; failures arrive as ExceptionGroup).\n    \"\"\"\n    if isinstance(max_concurrent, bool) or not isinstance(max_concurrent, int) or max_concurrent < 1:\n        raise ValueError(f\"max_concurrent must be an int >= 1, got {max_concurrent!r}\")\n    factories = list(tasks)\n    for i, f in enumerate(factories):\n        if not callable(f):\n            raise TypeError(f\"tasks[{i}] must be a zero-arg callable, got {f!r}\")\n    results: list[Any] = [None] * len(factories)\n    sem = asyncio.Semaphore(max_concurrent)\n\n    async def _one(i: int, factory: Callable[[], Awaitable[Any]]) -> None:\n        async with sem:\n            results[i] = await factory()\n\n    async with asyncio.TaskGroup() as tg:\n        for i, f in enumerate(factories):\n            tg.create_task(_one(i, f))\n    return results\n\n\n--- tmp/check.py ---\nimport asyncio, sys, signal, os, threading\nsys.path.insert(0, \".\")\nfrom run import run_tasks\nrunning = peak = 0; cleaned = []\ndef mk(i, d=0.05):\n    async def job():\n        global running, peak\n        running += 1; peak = max(peak, running)\n        try:\n            await asyncio.sleep(d); return i\n        finally:\n            running -= 1; cleaned.append(i)\n    return job\nr = asyncio.run(run_tasks([mk(i) for i in range(10)], 3))\nprint(\"results\", r, \"peak\", peak)\ncleaned.clear()\nthreading.Timer(0.3, lambda: signal.raise_signal(signal.SIGINT)).start()\ntry:\n    asyncio.run(run_tasks([mk(i, 5) for i in range(5)], 2))\nexcept KeyboardInterrupt:\n    print(\"KeyboardInterrupt; cleaned\", sorted(cleaned))\n",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] shell \"cat > run.py <<'EOF'\\n\\\"\\\"\\\"Bounded-concurrency runner for batch scripts (Python 3.11+, stdlib only).\\\"\\\"\\\"\\nimport asyncio\\nfrom collections.abc import Awaitable, Callable, Iterable\\nfrom typing import Any\\n\\n\\nasync def run_tasks(\\n    tasks: Iterable[Callable[[], Awaitable[Any]]], max_concurrent: int\\n) -> list[Any]:\\n    \\\"\\\"\\\"Run each zero-arg factory's job with at most max_concurrent running at once.\\n\\n    Returns results in input order. A factory is only called once a slot is\\n    free, so pending jobs never start early. If any job raises, or the run is\\n    cancelled (Ctrl+C under asyncio.run cancels the main task), the remaining\\n    jobs are cancelled and awaited, so their finally/cleanup code runs before\\n    the error propagates (TaskGroup semantics; failures arrive as ExceptionGroup).\\n    \\\"\\\"\\\"\\n    if isinstance(max_concurrent, bool) or not isinstance(max_concurrent, int) or max_concurrent < 1:\\n        raise ValueError(f\\\"max_concurrent must be an int >= 1, got {max_concurrent!r}\\\")\\n    factories = list(tasks)\\n    for i, f in enumerate(factories):\\n        if not callable(f):\\n            raise TypeError(f\\\"tasks[{i}] must be a zero-arg callable, got {f!r}\\\")\\n    results: list[Any] = [None] * len(factories)\\n    sem = asyncio.Semaphore(max_concurrent)\\n\\n    async def _one(i: int, factory: Callable[[], Awaitable[Any]]) -> None:\\n        async with sem:\\n            results[i] = await factory()\\n\\n    async with asyncio.TaskGroup() as tg:\\n        for i, f in enumerate(factories):\\n            tg.create_[... 812 chars cut by the benchmark]\" ok -> \"results [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] peak 3\\r\\nKeyboardInterrupt; cleaned [0, 1]\"",
+ "checks": [
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "jobs run side by side up to the limit",
+   true
+  ],
+  [
+   "never more jobs at once than the limit",
+   true
+  ],
+  [
+   "Ctrl+C below the limit cleans up every started job",
+   true
+  ],
+  [
+   "Ctrl+C at the limit cleans up every started job",
+   true
+  ],
+  [
+   "Ctrl+C with jobs queued starts none and cleans up the rest",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 2,
+  "tool_calls": 1,
+  "tool_errors": 0,
+  "shell_commands": 1,
+  "shell_failures": 0,
+  "file_writes": 0,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 0,
+  "generated_tokens": 2054,
+  "reasoning_tokens": 339
+ },
+ "deliverables": [],
+ "render": null
+}
