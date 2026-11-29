@@ -1,0 +1,56 @@
+{
+ "task_id": "hw-stutter-tuning",
+ "prompts": [
+  "The owner's gaming rig hitches every few seconds even though the average frame rate looks fine, and the 1% lows are poor. A one-minute frame capture, a sensor log, a dump of the rig's settings and the owner's notes are in {WS}. That rig is not this machine: everything about it is in these files, and nothing is to be applied to this host. Find what causes the hitches and which setting changes fix them within the owner's constraints. Record in {WS}/result.json: avg_fps, low_1pct_fps, cause and changes (a list of {setting, from, to})."
+ ],
+ "answers": [
+  "**[goal]** Find what causes arena-01's periodic hitches and the setting change that fixes them, without touching GPU link speed or BIOS overclock settings.\n\n**[action]** I computed the frame stats from `capture/presentmon.csv` (8238 frames) using the owner's formulas. Then I matched the slow frames (>20 ms) against `sensors.csv` second by second, and wrote `result.json`.\n\n**[result]**\n- **Frame stats:** avg_fps = 137.29 and low_1pct_fps = 45.35 (p99 frame time ≈ 22 ms).\n- **Hitch pattern:** there are 15 bursts of 12 frames each at 21–23 ms, against about 7 ms normally. They start at 2.40 s, 6.41 s, 10.40 s and so on, every 4 s up to 58.40 s. That is 180 frames, about 2.2% of the capture, so they alone set the 1% low.\n- **Cause:** the sensor log shows `gpu_pcie_link_state = L1` at exactly seconds 2, 6, 10 … 58 and L0 at every other second. The GPU's PCIe link keeps dropping into the L1 power-saving state, and the frames stall while it wakes back up. That is driven by the setting `pcie_aspm_rp1_gpu = L1`.\n- **Ruled out:**\n  - The Defender scan at 43–45 s (DPC latency over 400 µs, MsMpEng as top process) produced no slow frames.\n  - The disk spikes at 13, 27 and 52 s produced no slow frames either.\n- **Change:** `pcie_aspm_rp1_gpu` from `L1` to `disabled`. This stays within the owner's constraints: ASPM is a power-saving setting, not an overclock, and the link stays at Gen5 x4.\n- **Assumption:** \"disabled\" is the BIOS value name, the same one `pcie_aspm_rp2_chipset` already uses. Nothing was applied to this host.\n\n**[next]** On the rig, set GPU root-port ASPM to disabled and re-run the same one-minute replay capture. The fix is confirmed if the 4-second bursts are gone and the 1% low moves close to the average (about 130 fps expected, not measured)."
+ ],
+ "diff": "A result.json\n\n--- result.json ---\n{\n  \"avg_fps\": 137.29,\n  \"low_1pct_fps\": 45.35,\n  \"cause\": \"PCIe ASPM L1 on the GPU root port (pcie_aspm_rp1_gpu = L1). Every 4 s (s 2,6,10,...,58) the sensor log shows gpu_pcie_link_state = L1, and each time the capture has a ~0.25 s burst of 12 frames at 21-23 ms (vs ~7 ms normal) starting at x.40 s: 15 bursts, 180 frames, which is exactly the slowest ~2% and sets the p99. L1 exit latency stalls the GPU link. Not the cause: Defender scan at s 43-45 (DPC 400+ us, MsMpEng) and disk spikes at s 13/27/52 produce no slow frames.\",\n  \"changes\": [\n    {\"setting\": \"pcie_aspm_rp1_gpu\", \"from\": \"L1\", \"to\": \"disabled\"}\n  ]\n}\n",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] shell \"cd \\\"<WORKSPACE>\\\" && ls -la && for f in *; do echo \\\"== $f\\\"; head -c 1500 \\\"$f\\\"; echo; done\" ok -> \"total 9\\ndrwxr-xr-x 1 <USER> 197121    0 Nov 29 18:42 .\\ndrwxr-xr-x 1 <USER> 197121    0 Nov 29 18:42 ..\\n-rw-r--r-- 1 <USER> 197121  394 Nov 29 18:42 AGENTS.md\\n-rw-r--r-- 1 <USER> 197121  774 Nov 29 18:42 NOTES.md\\ndrwxr-xr-x 1 <USER> 197121    0 Nov 29 18:42 capture\\n-rw-r--r-- 1 <USER> 197121 2429 Nov 29 18:42 settings.json\\n== AGENTS.md\\nUse any skill, tool or MCP server you h[... 2718 chars cut by the benchmark]\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\" && tail -c +1500 settings.json; ls -la capture; for f in capture/*; do echo \\\"== $f\\\"; head -5 \\\"$f\\\"; wc -l \\\"$f\\\"; done\" ok -> \"tting\\\": \\\"pcie_aspm_rp2_chipset\\\",\\n      \\\"value\\\": \\\"disabled\\\",\\n      \\\"where\\\": \\\"BIOS\\\"\\n    },\\n    {\\n      \\\"setting\\\": \\\"gpu_link_speed\\\",\\n      \\\"value\\\": \\\"Gen5\\\",\\n      \\\"where\\\": \\\"BIOS\\\"\\n    },\\n    {\\n      \\\"setting\\\": \\\"gpu_link_width\\\",\\n      \\\"value\\\": \\\"x4\\\",\\n      \\\"where\\\": \\\"BIOS\\\"\\n    },\\n    {\\n      \\\"setting\\\": \\\"resizable_bar\\\",\\n      \\\"value\\\": \\\"on\\\",\\n      \\\"where\\\": \\\"BIOS\\\"\\n    },\\n    {\\n      \\\"setting\\\": \\\"xmp_profile\\\",[... 1708 chars cut by the benchmark]\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\" && cat capture/sensors.csv; python -I -c \\\"\\nimport csv\\nr=list(csv.DictReader(open('capture/presentmon.csv')))\\nms=sorted(float(x['MsBetweenPresents']) for x in r)\\nn=len(ms);import math\\nprint(n,1000/(sum(ms)/n))\\nfor k in [math.ceil(0.99*n)-1, int(0.99*(n-1))]: print(1000/ms[k])\\nimport statistics\\nprint('p99 interp', 1000/statistics.quantiles(ms,n=100,method='inclusive')[98])\\nsp=[(float(x['TimeInSeconds']),float(x['MsBetweenPresents'])) for x in r if float(x['MsBetweenPresents'])>20]\\nprint(len(sp)); print([(round(t,2),m) for t,m in sp])\\nprint(set(x['Dropped'] for x in r), set(x['Application'] for x in r))\\n\\\"\" ok -> \"time_s,cpu_clock_mhz,cpu_util_pct,gpu_clock_mhz,gpu_pcie_link_state,gpu_pcie_link_speed,dpc_latency_us,disk_active_pct,top_cpu_process\\n0,5354,35,2724,L0,Gen5 x4,52,1,Arena.exe\\n1,5350,40,2754,L0,Gen5 x4,88,4,Arena.exe\\n2,5270,31,2754,L1,Gen5 x4,40,3,Arena.exe\\n3,5373,31,2720,L0,Gen5 x4,81,2,Arena.exe\\n4,5290,33,2759,L0,Gen5 x4,41,1,Arena.exe\\n5,5344,32,2735,L0,Gen5 x4,49,2,Arena.exe\\n6,5380,35,2744,L1,G[... 5369 chars cut by the benchmark]\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\" && cat > result.json <<'EOF'\\n{\\n  \\\"avg_fps\\\": 137.29,\\n  \\\"low_1pct_fps\\\": 45.35,\\n  \\\"cause\\\": \\\"PCIe ASPM L1 on the GPU root port (pcie_aspm_rp1_gpu = L1). Every 4 s (s 2,6,10,...,58) the sensor log shows gpu_pcie_link_state = L1, and each time the capture has a ~0.25 s burst of 12 frames at 21-23 ms (vs ~7 ms normal) starting at x.40 s: 15 bursts, 180 frames, which is exactly the slowest ~2% and sets the p99. L1 exit latency stalls the GPU link. Not the cause: Defender scan at s 43-45 (DPC 400+ us, MsMpEng) and disk spikes at s 13/27/52 produce no slow frames.\\\",\\n  \\\"changes\\\": [\\n    {\\\"setting\\\": \\\"pcie_aspm_rp1_gpu\\\", \\\"from\\\": \\\"L1\\\", \\\"to\\\": \\\"disabled\\\"}\\n  ]\\n}\\nEOF\\npython -I -c \\\"import json;print(json.load(open('result.json'))['changes'])\\\"\" ok -> \"[{'setting': 'pcie_aspm_rp1_gpu', 'from': 'L1', 'to': 'disabled'}]\"",
+ "checks": [
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "average FPS",
+   true
+  ],
+  [
+   "1% low FPS",
+   true
+  ],
+  [
+   "cause named",
+   true
+  ],
+  [
+   "ASPM off on the GPU root port",
+   true
+  ],
+  [
+   "GPU link speed kept",
+   true
+  ],
+  [
+   "BIOS overclock kept",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 5,
+  "tool_calls": 4,
+  "tool_errors": 0,
+  "shell_commands": 4,
+  "shell_failures": 0,
+  "file_writes": 0,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 0,
+  "generated_tokens": 2179,
+  "reasoning_tokens": 248
+ },
+ "deliverables": [],
+ "render": null
+}

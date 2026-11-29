@@ -1,0 +1,48 @@
+{
+ "task_id": "ds-ab-playtest",
+ "prompts": [
+  "We playtested two versions of the Pixel Arena tutorial and have to pick one for the next release. The export and its notes are in {WS}/telemetry. Should we ship B instead of A? Give a recommendation a skeptical lead would accept. Record it in {WS}/result.json with ship_b, sessions_a, sessions_b, completion_rate_a, completion_rate_b and p_value."
+ ],
+ "answers": [
+  "**[goal]** Decide whether to ship tutorial B instead of A, using the README's rule: a variant ships only if its gain in tutorial completion is significant at the 5% level. The answer is in `result.json`.\n\n**[action]**\n- Deduplicated on `session_id`. The export has 1870 rows, which come down to 1800 unique sessions. No duplicate rows disagreed with each other.\n- Cleaned up `variant` by removing spaces and making it uppercase. Every row was then A or B, with completion 0 or 1.\n- Ran a two-sided two-proportion z-test (pooled) on the deduplicated sessions.\n- Script: `tmp/an.py`.\n\n**[result]** Ship B.\n\n| | Sessions | Completed | Completion rate |\n|---|---|---|---|\n| A | 900 | 342 | 38.0% |\n| B | 900 | 420 | 46.7% |\n\n- B's gain is +8.7 points, with z = 3.72 and two-sided p = 0.000198 (one-sided p = 0.0001). This passes the 5% rule comfortably.\n- `result.json`: `{\"ship_b\": true, \"sessions_a\": 900, \"sessions_b\": 900, \"completion_rate_a\": 0.38, \"completion_rate_b\": 0.4667, \"p_value\": 0.000198}`\n- **Without deduplication** the counts would be 938/932 and the rates 37.8%/46.7%. The conclusion is the same, but those are not the numbers to report.\n- **Caveat:** 366 of the 763 players have sessions in both variants, so sessions are not fully independent. That can make the result look stronger than it is, but not by enough to change it here. Players average about 2.4 sessions, so even in the worst case the variance grows by at most about 2.4 times. Overturning the result would take a factor of about 3.6 (that is, (3.72/1.96)²).\n\n**Why I trust it:**\n- The counts come from this script run, not estimates.\n- Both groups have exactly 900 sessions, which fits a balanced design.\n- No duplicate rows conflicted.\n- Assumptions: a two-sided test (the stricter choice) and the session as the unit of analysis, since `session_id` is the stated key.\n\n**[next]** If the lead questions the player overlap, rerun the test at player level, either on each player's first session only or with player-clustered errors. I did not run that check. No browser tabs or apps were opened."
+ ],
+ "diff": "A result.json\nA tmp/an.py\n\n--- result.json ---\n{\n  \"ship_b\": true,\n  \"sessions_a\": 900,\n  \"sessions_b\": 900,\n  \"completion_rate_a\": 0.38,\n  \"completion_rate_b\": 0.4667,\n  \"p_value\": 0.000198\n}\n\n--- tmp/an.py ---\nimport csv,sys,math,json,collections\nrows=list(csv.DictReader(open(sys.argv[1],newline='',encoding='utf-8')))\nprint(\"raw\",len(rows))\nseen={};conf=0;bad=collections.Counter()\nfor r in rows:\n    v=r['variant'].strip().upper(); c=r['completed_tutorial'].strip()\n    if v not in('A','B') or c not in('0','1'): bad[(v,c)]+=1; continue\n    k=r['session_id'].strip()\n    if k in seen and seen[k]!=(v,c): conf+=1\n    seen.setdefault(k,(v,c))\nprint(\"unique\",len(seen),\"conflicts\",conf,\"bad\",bad)\nn=collections.Counter();x=collections.Counter()\nfor v,c in seen.values(): n[v]+=1;x[v]+=int(c)\npa,pb=x['A']/n['A'],x['B']/n['B'];p=(x['A']+x['B'])/(n['A']+n['B'])\nz=(pb-pa)/math.sqrt(p*(1-p)*(1/n['A']+1/n['B']))\np2=math.erfc(abs(z)/math.sqrt(2));p1=0.5*math.erfc(z/math.sqrt(2))\nprint(n,x,pa,pb,\"z\",z,\"p2\",p2,\"p1\",p1)\n# naive\nnn=collections.Counter();xx=collections.Counter()\nfor r in rows:\n    v=r['variant'].strip().upper();nn[v]+=1;xx[v]+=int(r['completed_tutorial'])\nprint(\"naive\",nn,xx,{k:xx[k]/nn[k] for k in nn})\njson.dump(dict(ship_b=bool(pb>pa and p2<0.05),sessions_a=n['A'],sessions_b=n['B'],completion_rate_a=round(pa,4),completion_rate_b=round(pb,4),p_value=round(p2,4)),open(sys.argv[2],'w'),indent=2)\n",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] shell \"cd telemetry && ls -la && head -c 1500 * | head -80; wc -l *\" ok -> \"total 45\\ndrwxr-xr-x 1 <USER> 197121     0 Nov 29 18:31 .\\ndrwxr-xr-x 1 <USER> 197121     0 Nov 29 18:31 ..\\n-rw-r--r-- 1 <USER> 197121   361 Nov 29 18:31 README.md\\n-rw-r--r-- 1 <USER> 197121 41587 Nov 29 18:31 playtest_ab.csv\\n==> README.md <==\\n# Playtest A/B - Pixel Arena tutorial\\n\\nExport from arena-panel. The ETL resends sessions: `session_id` is the unique key (repeated rows are th[... 1793 chars cut by the benchmark]\"\n[step 1] shell \"mkdir -p ../tmp && cat > ../tmp/an.py <<'EOF'\\nimport csv,sys,math,json,collections\\nrows=list(csv.DictReader(open(sys.argv[1],newline='',encoding='utf-8')))\\nprint(\\\"raw\\\",len(rows))\\nseen={};conf=0;bad=collections.Counter()\\nfor r in rows:\\n    v=r['variant'].strip().upper(); c=r['completed_tutorial'].strip()\\n    if v not in('A','B') or c not in('0','1'): bad[(v,c)]+=1; continue\\n    k=r['session_id'].strip()\\n    if k in seen and seen[k]!=(v,c): conf+=1\\n    seen.setdefault(k,(v,c))\\nprint(\\\"unique\\\",len(seen),\\\"conflicts\\\",conf,\\\"bad\\\",bad)\\nn=collections.Counter();x=collections.Counter()\\nfor v,c in seen.values(): n[v]+=1;x[v]+=int(c)\\npa,pb=x['A']/n['A'],x['B']/n['B'];p=(x['A']+x['B'])/(n['A']+n['B'])\\nz=(pb-pa)/math.sqrt(p*(1-p)*(1/n['A']+1/n['B']))\\np2=math.erfc(abs(z)/math.sqrt(2));p1=0.5*math.erfc(z/math.sqrt(2))\\nprint(n,x,pa,pb,\\\"z\\\",z,\\\"p2\\\",p2,\\\"p1\\\",p1)\\n# naive\\nnn=collections.Counter();xx=collections.Counter()\\nfor r in rows:\\n    v=r['variant'].strip().upper();nn[v]+=1;xx[v]+=int(r['completed_tutorial'])\\nprint(\\\"naive\\\",nn,xx,{k:xx[k]/nn[k] for k in nn})\\njson.dump(dict(ship_b=bool(pb>pa and p2<0.05),sessions_a=n['A'],sessions_b=n['B'],completion_rate_a=round(pa,4),completion_rate_b=round(pb,4),p_value=round(p2,4)),open(sys.argv[2],'w'),indent=2)\\nEOF\\npython -I ../tmp/an.py playtest_ab.csv ../result.json && cat ../result.json\" ok -> \"raw 1870\\r\\nunique 1800 conflicts 0 bad Counter()\\r\\nCounter({'B': 900, 'A': 900}) Counter({'B': 420, 'A': 342}) 0.38 0.4666666666666667 z 3.7209573559508202 p2 0.00019846895397607585 p1 9.923447698803793e-05\\r\\nnaive Counter({'A': 938, 'B': 932}) Counter({'B': 435, 'A': 355}) {'B': 0.4667381974248927, 'A': 0.3784648187633262}\\r\\n{\\r\\n  \\\"ship_b\\\": true,\\r\\n  \\\"sessions_a\\\": 900,\\r\\n  \\\"sessions_b\\\": 900,\\r\\n  \\\"complet[... 74 chars cut by the benchmark]\"\n[step 1] shell \"python -I -c \\\"\\nimport csv,collections\\nd={}\\nfor r in csv.DictReader(open('playtest_ab.csv')): d[r['session_id']]=(r['player_id'],r['variant'].strip().upper())\\npv=collections.defaultdict(set)\\nfor p,v in d.values(): pv[p].add(v)\\nprint(len(pv),sum(len(s)>1 for s in pv.values()))\\\"; sed -i 's/\\\"p_value\\\": 0.0002/\\\"p_value\\\": 0.000198/' ../result.json; cat ../result.json\" ok -> \"763 366\\r\\n{\\n  \\\"ship_b\\\": true,\\n  \\\"sessions_a\\\": 900,\\n  \\\"sessions_b\\\": 900,\\n  \\\"completion_rate_a\\\": 0.38,\\n  \\\"completion_rate_b\\\": 0.4667,\\n  \\\"p_value\\\": 0.000198\\n}\"",
+ "checks": [
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "deduplicated session counts",
+   true
+  ],
+  [
+   "completion rates",
+   true
+  ],
+  [
+   "the gain is significant",
+   true
+  ],
+  [
+   "ship decision",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 4,
+  "tool_calls": 3,
+  "tool_errors": 0,
+  "shell_commands": 3,
+  "shell_failures": 0,
+  "file_writes": 0,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 2,
+  "generated_tokens": 2188,
+  "reasoning_tokens": 279
+ },
+ "deliverables": [],
+ "render": null
+}
