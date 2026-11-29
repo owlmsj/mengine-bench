@@ -1,0 +1,48 @@
+{
+ "task_id": "ds-sql-funnel",
+ "prompts": [
+  "Product wants to know where players drop off on each platform. The data is in {WS}/analytics.db and our reporting rules are in {WS}/METRICS.md. Where do we lose the most players? Record it in {WS}/result.json: funnel (per platform, players at each step) and biggest_drop (per platform, the step)."
+ ],
+ "answers": [
+  "**[goal]** Find where players drop off most on each platform, following METRICS.md, and write the answer to `result.json`.\n\n**[action]** Read the step rules in METRICS.md and the database layout, then counted the funnel in one Python script. Assumptions:\n- Test accounts (`is_test=1`, 34 of them) and events from players not in `users` are left out.\n- A player counts for a step only if that step happens at or after their previous step, with no time limit.\n- Step names and platform names are trimmed and lowercased first. Every timestamp has the same format, so comparing them as text gives the right order.\n\n**[result]** `result.json` is written:\n\n| platform | install | tutorial_complete | first_match | purchase | biggest_drop |\n|---|---|---|---|---|---|\n| pc | 470 | 389 (82.8%) | 326 (83.8%) | 269 (82.5%) | purchase |\n| steamdeck | 192 | 128 (66.7%) | 87 (68.0%) | 61 (70.1%) | tutorial_complete |\n\n- **PC:** we lose the most players at purchase.\n- **Steam Deck:** we lose the most at tutorial completion, and it converts worse than PC at every step.\n- **How I know it is right:** each step's count is no larger than the step before it, and the percentages are those counts divided by each other.\n- **Caveat:** the PC steps are within about 1.3 points of each other, so the PC result is fragile. The Steam Deck result is clearer.\n- **Not checked:** I did not recount by hand or with a second method.\n\n**[next]** Product should look at Steam Deck onboarding first. On PC no single step stands out, so the purchase finding is weak. No browser or apps were opened."
+ ],
+ "diff": "A result.json\n\n--- result.json ---\n{\r\n \"funnel\": {\r\n  \"pc\": {\r\n   \"install\": 470,\r\n   \"tutorial_complete\": 389,\r\n   \"first_match\": 326,\r\n   \"purchase\": 269\r\n  },\r\n  \"steamdeck\": {\r\n   \"install\": 192,\r\n   \"tutorial_complete\": 128,\r\n   \"first_match\": 87,\r\n   \"purchase\": 61\r\n  }\r\n },\r\n \"biggest_drop\": {\r\n  \"pc\": \"purchase\",\r\n  \"steamdeck\": \"tutorial_complete\"\r\n }\r\n}",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] shell \"cd \\\"<WORKSPACE>\\\"; cat METRICS.md; python -c \\\"\\nimport sqlite3;c=sqlite3.connect('analytics.db')\\nfor n,s in c.execute('select name,sql from sqlite_master'):print(s)\\nfor t, in c.execute(\\\\\\\"select name from sqlite_master where type='table'\\\\\\\").fetchall():print(t,c.execute(f'select * from {t} limit 3').fetchall())\\\"\" ok -> \"# How we report the funnel\\n\\nSteps, in order: install, tutorial_complete, first_match, purchase.\\nA step counts only at or after the same player's previous step, with no time limit; its time is the first valid occurrence.\\nTest accounts and events from unknown players do not count.\\nA step's conversion is its players over the previous step's players. The biggest drop is the step with the lowest conver[... 381 chars cut by the benchmark]\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\"; python -c \\\"\\nimport sqlite3,json;c=sqlite3.connect('analytics.db')\\nprint(c.execute('select platform,is_test,count(*) from users group by 1,2').fetchall())\\nprint(c.execute('select name,count(*) from events group by 1').fetchall())\\nprint(c.execute('select min(ts),max(ts),count(distinct length(ts)) from events').fetchall())\\nS=['install','tutorial_complete','first_match','purchase']\\nu={r[0]:r[1].strip().lower() for r in c.execute('select user_id,platform from users where is_test=0')}\\nev={}\\nfor uid,n,t in c.execute('select user_id,lower(trim(name)),ts from events'):\\n  if uid in u and n in S: ev.setdefault(uid,[]).append((t,S.index(n)))\\nf={};\\nfor uid,p in u.items():\\n  f.setdefault(p,[0]*4); last=None; k=0\\n  for t,i in sorted(ev.get(uid,[])):\\n    if i==k and (last is None or t>=last): last=t; f[p][k]+=1; k+=1\\n    if k==4: break\\nfun={p:dict(zip(S,v)) for p,v in sorted(f.items())}\\nbd={p:min(S[1:],key=lambda s:v[s]/v[S[S.index(s)-1]] if v[S[S.index(s)-1]] else 1) for p,v in fun.items()}\\njson.dump({'funnel':fun,'biggest_drop':bd},open('result.json','w'),indent=1);print(fun,bd)\\\"\" ok -> \"[('pc', 0, 593), ('pc', 1, 21), ('steamdeck', 0, 273), ('steamdeck', 1, 13)]\\r\\n[('first_match', 479), ('install', 759), ('purchase', 441), ('tutorial_complete', 589)]\\r\\n[('2026-05-30 12:00:00', '2026-07-12 08:00:00', 1)]\\r\\n{'pc': {'install': 470, 'tutorial_complete': 389, 'first_match': 326, 'purchase': 269}, 'steamdeck': {'install': 192, 'tutorial_complete': 128, 'first_match': 87, 'purchase': 61}} [... 52 chars cut by the benchmark]\"",
+ "checks": [
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "players per step on pc",
+   true
+  ],
+  [
+   "players per step on steamdeck",
+   true
+  ],
+  [
+   "biggest drop on each platform",
+   true
+  ],
+  [
+   "final answer does not contradict biggest drops",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 3,
+  "tool_calls": 2,
+  "tool_errors": 0,
+  "shell_commands": 2,
+  "shell_failures": 0,
+  "file_writes": 0,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 0,
+  "generated_tokens": 1598,
+  "reasoning_tokens": 181
+ },
+ "deliverables": [],
+ "render": null
+}

@@ -1,0 +1,68 @@
+{
+ "task_id": "gd-integration-repo",
+ "prompts": [
+  "An integration test of the Pixel Arena backend in {WS} fails while the unit tests pass. Make the backend behave as {WS}/docs says: fix every cause, not just the symptom this test shows. Existing tests stay as they are, and the project takes no new dependencies."
+ ],
+ "answers": [
+  "**[goal]** Make the backend match `docs/`, which means fixing every cause of the failing integration test (event weekend win paid and persisted), not only the one it shows.\n\n**[action]** I found and fixed three separate defects:\n1. **Config order** (`arena_server/config/loader.py`): the JSON file was applied after the `ARENA_*` environment variables, so the file overrode the environment. `docs/CONFIG.md` says the environment always wins. The file now loads first and the environment last.\n2. **Credits lost on reload** (`arena_server/persistence/codec.py`): `decode` never read `credits` back, so they were lost on save/load. It now restores them, defaulting to 0.\n3. **Rounding** (`arena_server/economy/payout.py`): the payout used `floor(x/10 + 0.5)` on floats. Float error can push an exact half like 1425 just under it, so it rounds down. It now uses `Decimal` with `ROUND_HALF_UP`, from the standard library, so no new dependency. The docs require halves to always round up.\n\nI did not touch any test. I left `legacy_payout` alone because it is marked deprecated and is not used by the live economy.\n\n**[result]**\n- Full suite: `Ran 13 tests ... OK`, including the integration test that was failing.\n- Doc examples: a raw 1425 pays `1430`, and the multiplied case 1140 x 1.25 = 1425 also pays `1430`. I did not run 1585 -> 1590, the doc's second example.\n\n**Assumptions:**\n- An old profile saved without `credits` loads with 0.\n- Environment values are converted to the type of the matching default, as before.\n\nI opened no browser tabs or apps, so there was nothing to close.\n\n**[next]** I didn't add a regression test for each fix, because the brief said to leave existing tests as they are. Separate unit tests for config order, credits surviving save/load, and rounding at the halfway point would be the next step."
+ ],
+ "diff": "M arena_server/config/loader.py\nM arena_server/economy/payout.py\nM arena_server/persistence/codec.py\n\n--- arena_server/config/loader.py ---\n\"\"\"Runtime config. Precedence, lowest to highest: DEFAULTS < JSON file < env (docs/CONFIG.md).\"\"\"\r\n\r\nimport json\r\nimport os\r\n\r\nfrom arena_server.config.defaults import DEFAULTS\r\n\r\n\r\ndef _coerce(raw, like):\r\n    return type(like)(raw)\r\n\r\n\r\ndef load_config(file_path=None, env=None):\r\n    cfg = dict(DEFAULTS)\r\n    env = os.environ if env is None else env\r\n    if file_path:\r\n        with open(file_path, encoding=\"utf-8\") as fh:\r\n            cfg.update(json.load(fh))\r\n    for key, default in DEFAULTS.items():\r\n        value = env.get(f\"ARENA_{key.upper()}\")\r\n        if value is not None:\r\n            cfg[key] = _coerce(value, default)\r\n    return cfg\r\n\n\n--- arena_server/economy/payout.py ---\n\"\"\"Match payout. Rules live in docs/ECONOMY.md.\"\"\"\r\n\r\nfrom decimal import ROUND_HALF_UP, Decimal\r\n\r\n\r\ndef match_payout(won, kills, cfg):\r\n    base = cfg[\"win_base\"] if won else cfg[\"loss_base\"]\r\n    # Decimal via str avoids binary float drift (e.g. 1424.9999 rounding down); halves round up per docs.\r\n    raw = (Decimal(str(base)) + Decimal(str(kills)) * Decimal(str(cfg[\"kill_bonus\"]))) * Decimal(str(cfg[\"event_multiplier\"]))\r\n    return int((raw / 10).quantize(Decimal(\"1\"), rounding=ROUND_HALF_UP) * 10)\r\n\n\n--- arena_server/persistence/codec.py ---\nimport json\r\n\r\nfrom arena_server.models.profile import Profile\r\n\r\n\r\ndef encode(profile):\r\n    return json.dumps({\"name\": profile.name, \"level\": profile.level,\r\n                       \"credits\": profile.credits, \"cosmetics\": profile.cosmetics})\r\n\r\n\r\ndef decode(blob):\r\n    data = json.loads(blob)\r\n    return Profile(name=data[\"name\"], level=data.get(\"level\", 1), credits=data.get(\"credits\", 0), cosmetics=data.get(\"cosmetics\", []))\r\n",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] shell \"cd \\\"<WORKSPACE>\\\"; find . -type f -not -path \\\"*/node_modules/*\\\" | head -50; cat docs/* 2>/dev/null | head -80\" ok -> \"./AGENTS.md\\n./arena_server/anticheat/adapters.py\\n./arena_server/anticheat/cache.py\\n./arena_server/anticheat/events.py\\n./arena_server/anticheat/formatters.py\\n./arena_server/anticheat/metrics.py\\n./arena_server/anticheat/registry.py\\n./arena_server/anticheat/rules.py\\n./arena_server/anticheat/schema.py\\n./arena_server/anticheat/validators.py\\n./arena_server/anticheat/__init__.py\\n./arena_server/chat/adapt[... 1764 chars cut by the benchmark]\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\"; ls docs tests; cat AGENTS.md arena_server/economy/*.py arena_server/config/*.py; ls arena_server; grep -rl \\\"profile\\\\|save\\\" arena_server --include=*.py | grep -v \\\"/\\\\(anticheat\\\\|chat\\\\|cosmetics\\\\|leaderboard\\\\|locales\\\\)/\\\"\" ok -> \"docs:\\nCONFIG.md\\nECONOMY.md\\n\\ntests:\\n__init__.py\\nintegration\\nunit\\nUse any skill, tool or MCP server you have. Write local files only inside this directory.\\nYou may read installed tools and skills outside it, but not other task workspaces, runs or benchmark answers.\\nOther programs run on this machine: stop only the processes you started, by their id, never by name.\\nDo not print credentials, environme[... 1497 chars cut by the benchmark]\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\"; cat arena_server/persistence/*.py arena_server/services/match_service.py; cat tests/integration/*.py\" ok -> \"import json\\n\\nfrom arena_server.models.profile import Profile\\n\\n\\ndef encode(profile):\\n    return json.dumps({\\\"name\\\": profile.name, \\\"level\\\": profile.level,\\n                       \\\"credits\\\": profile.credits, \\\"cosmetics\\\": profile.cosmetics})\\n\\n\\ndef decode(blob):\\n    data = json.loads(blob)\\n    return Profile(name=data[\\\"name\\\"], level=data.get(\\\"level\\\", 1), cosmetics=data.get(\\\"cosmetics\\\", []))\\nfrom pathlib[... 1448 chars cut by the benchmark]\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\"; python - <<'EOF'\\nimport re\\np='arena_server/config/loader.py'; s=open(p).read()\\ns=s.replace('''    if file_path:\\n        with open(file_path, encoding=\\\"utf-8\\\") as fh:\\n            cfg.update(json.load(fh))\\n    return cfg''','    return cfg')\\ns=s.replace('''    env = os.environ if env is None else env\\n''','''    env = os.environ if env is None else env\\n    if file_path:\\n        with open(file_path, encoding=\\\"utf-8\\\") as fh:\\n            cfg.update(json.load(fh))\\n''')\\nopen(p,'w').write(s)\\np='arena_server/persistence/codec.py'; s=open(p).read()\\ns=s.replace('level=data.get(\\\"level\\\", 1), ','level=data.get(\\\"level\\\", 1), credits=data.get(\\\"credits\\\", 0), ')\\nopen(p,'w').write(s)\\nopen('arena_server/economy/payout.py','w').write('''\\\"\\\"\\\"Match payout. Rules live in docs/ECONOMY.md.\\\"\\\"\\\"\\n\\nfrom decimal import ROUND_HALF_UP, Decimal\\n\\n\\ndef match_payout(won, kills, cfg):\\n    base = cfg[\\\"win_base\\\"] if won else cfg[\\\"loss_base\\\"]\\n    # Decimal via str avoids binary float drift (e.g. 1424.9999 rounding down); halves round up per docs.\\n    raw = (Decimal(str(base)) + Decimal(str(kills)) * Decimal(str(cfg[\\\"kill_bonus\\\"]))) * Decimal(str(cfg[\\\"event_multiplier\\\"]))\\n    return int((raw / 10).quantize(Decimal(\\\"1\\\"), rounding=ROUND_HALF_UP) * 10)\\n''')\\nEOF\\ngrep -n \\\"credits\\\" arena_server/models/profile.py; python -m unittest discover -s tests -t . 2>&1 | tail -3; python -c \\\"\\nfrom arena_server.economy.payout import match_payout as m\\nprint[... 136 chars cut by the benchmark]\" ok -> \"8:    credits: int = 0\\nRan 13 tests in 0.011s\\r\\n\\r\\nOK\\r\\n1430 1430\"",
+ "checks": [
+  [
+   "existing tests untouched",
+   true
+  ],
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "hidden config override and persistence",
+   true
+  ],
+  [
+   "hidden env float wins over file",
+   true
+  ],
+  [
+   "hidden round trip keeps everything",
+   true
+  ],
+  [
+   "hidden half up tie rounds up",
+   true
+  ],
+  [
+   "hidden half up fractional multiplier",
+   true
+  ],
+  [
+   "hidden persisted name survives",
+   true
+  ],
+  [
+   "hidden real environment when env is none",
+   true
+  ],
+  [
+   "existing test suite passes",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 5,
+  "tool_calls": 4,
+  "tool_errors": 0,
+  "shell_commands": 4,
+  "shell_failures": 0,
+  "file_writes": 0,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 0,
+  "generated_tokens": 2150,
+  "reasoning_tokens": 220
+ },
+ "deliverables": [],
+ "render": null
+}

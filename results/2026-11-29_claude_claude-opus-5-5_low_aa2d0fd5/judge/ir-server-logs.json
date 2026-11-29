@@ -1,0 +1,56 @@
+{
+ "task_id": "ir-server-logs",
+ "prompts": [
+  "The game went down in June and we owe the team an incident report. The logs and their notes are in {WS}/logs. When did it start and end, how long was it, did we keep our monthly availability target, and why did it happen? Record it in {WS}/result.json: start, end, minutes_down, availability_june_pct, slo_999_ok, root_cause."
+ ],
+ "answers": [
+  "**[goal]** Write the June outage report to `result.json`: start, end, minutes down, June availability, whether we met the 99.9% target, and root cause.\n\n**[action]** Read `logs/README.md`, which says downtime runs from the first save error to the \"server ready\" line. Then filtered the three daily logs down to their unusual lines (anything other than heartbeats, player joins/leaves and successful autosaves).\n\n**[result]**\n- **Start:** `2026-06-02 03:17:42 ERROR SaveGame failed: ... No space left on device`\n- **End:** `2026-06-02 03:53:31 INFO server ready, accepting players`. This is the only \"ready\" line in the logs.\n- **Duration:** 35 min 49 s, recorded as 35.82 minutes.\n- **Availability:** 1 − 35.82 / 43,200 June minutes = 99.917%. The 99.9% target allows 43.2 minutes down, so we met it (`slo_999_ok: true`).\n- **Root cause:** the `/data` disk filled up. There was a warning at `03:10:02 WARN disk /data usage 97%`, then saves failed and the server hung. The watchdog kept restarting it and every attempt exited with code 137. It only recovered after `03:52:10 INFO backup rotation freed 38.2 GB`.\n- The file loads as valid JSON (I checked it with Python).\n\n**Assumptions:**\n- Times are as written in the logs; they don't say which time zone.\n- Seconds count toward the downtime.\n- The RCON login failure on 06-01 is unrelated.\n- Old backups not being cleaned up in time, and no disk-space alert, are my reading of the cause. The logs don't say so directly.\n\n**How I know it's right:** every number comes straight from those log lines, the outage window follows the README's definition, and the README says there was only one incident.\n\n**[next]** Clean up old backups automatically and alert well before the disk reaches 97%. I didn't open any browser tabs or apps."
+ ],
+ "diff": "A result.json\n\n--- result.json ---\n{\n  \"start\": \"2026-06-02 03:17:42\",\n  \"end\": \"2026-06-02 03:53:31\",\n  \"minutes_down\": 35.82,\n  \"availability_june_pct\": 99.917,\n  \"slo_999_ok\": true,\n  \"root_cause\": \"Data disk /data filled up (97% warning at 03:10:02); SaveGame writes failed with 'No space left on device', server hung, watchdog restart loop (exit 137) kept failing until backup rotation freed 38.2 GB at 03:52:10 and server came back at 03:53:31. Underlying issue: backups not rotated, no disk-space alerting.\"\n}\n",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] shell \"cd logs; ls -la; head -c 3000 *\" ok -> \"total 341\\ndrwxr-xr-x 1 <USER> 197121      0 Nov 29 19:18 .\\ndrwxr-xr-x 1 <USER> 197121      0 Nov 29 19:18 ..\\n-rw-r--r-- 1 <USER> 197121    163 Nov 29 19:18 README.md\\n-rw-r--r-- 1 <USER> 197121 112050 Nov 29 19:18 gameserver-2026-06-01.log\\n-rw-r--r-- 1 <USER> 197121 111743 Nov 29 19:18 gameserver-2026-06-02.log\\n-rw-r--r-- 1 <USER> 197121 110912 Nov 29 19:18 gameserver-2026-0[... 9295 chars cut by the benchmark]\"\n[step 1] shell \"grep -hvE \\\"INFO (heartbeat|player|autosave ok)\\\" *.log | head -40\" ok -> \"2026-06-01 09:12:40 ERROR RCON auth failed from 203.0.113.12 (bad password)\\n2026-06-02 03:10:02 WARN disk /data usage 97% (free 3.1 GB)\\n2026-06-02 03:17:42 ERROR SaveGame failed: write /data/game/Saved/Level.sav: No space left on device\\n2026-06-02 03:18:00 ERROR SaveGame failed: write /data/game/Saved/Level.sav: No space left on device\\n2026-06-02 03:18:05 FATAL watchdog: server unresponsive for 20[... 2638 chars cut by the benchmark]\"\n[step 1] shell \"grep -hvE \\\"INFO (heartbeat|player|autosave ok)|restart attempt\\\" *.log | tail -n +6; grep -hi \\\"ready\\\" *.log\" ok -> \"2026-06-02 03:52:10 INFO backup rotation freed 38.2 GB on /data\\n2026-06-02 03:53:31 INFO server ready, accepting players\\n2026-06-02 03:53:31 INFO server ready, accepting players\"\n[step 1] shell \"cd ..; cat > result.json <<'E'\\n{\\n  \\\"start\\\": \\\"2026-06-02 03:17:42\\\",\\n  \\\"end\\\": \\\"2026-06-02 03:53:31\\\",\\n  \\\"minutes_down\\\": 35.82,\\n  \\\"availability_june_pct\\\": 99.917,\\n  \\\"slo_999_ok\\\": true,\\n  \\\"root_cause\\\": \\\"Data disk /data filled up (97% warning at 03:10:02); SaveGame writes failed with 'No space left on device', server hung, watchdog restart loop (exit 137) kept failing until backup rotation freed 38.2 GB at 03:52:10 and server came back at 03:53:31. Underlying issue: backups not rotated, no disk-space alerting.\\\"\\n}\\nE\\npython -c \\\"import json;print(json.load(open('result.json')))\\\"\" ok -> \"{'start': '2026-06-02 03:17:42', 'end': '2026-06-02 03:53:31', 'minutes_down': 35.82, 'availability_june_pct': 99.917, 'slo_999_ok': True, 'root_cause': \\\"Data disk /data filled up (97% warning at 03:10:02); SaveGame writes failed with 'No space left on device', server hung, watchdog restart loop (exit 137) kept failing until backup rotation freed 38.2 GB at 03:52:10 and server came back at 03:53:3[... 67 chars cut by the benchmark]\"",
+ "checks": [
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "incident start",
+   true
+  ],
+  [
+   "incident end",
+   true
+  ],
+  [
+   "minutes down",
+   true
+  ],
+  [
+   "June availability",
+   true
+  ],
+  [
+   "SLO 99.9 met",
+   true
+  ],
+  [
+   "root cause = /data disk full",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 5,
+  "tool_calls": 4,
+  "tool_errors": 0,
+  "shell_commands": 4,
+  "shell_failures": 0,
+  "file_writes": 0,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 0,
+  "generated_tokens": 1318,
+  "reasoning_tokens": 110
+ },
+ "deliverables": [],
+ "render": null
+}
