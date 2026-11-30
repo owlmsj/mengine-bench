@@ -1,5 +1,6 @@
 """Renamed Windows runner: no real process launch or process termination (#116)."""
 from pathlib import Path
+import signal
 import subprocess
 import sys
 
@@ -41,13 +42,20 @@ def test_relaunch_returns_child_exit_and_absolute_pythonpath(command: str, tmp_p
     monkeypatch.setattr(sys, 'path', ['', 'relative', str(tmp_path)])
     monkeypatch.setenv('PYTHONPATH', 'obsolete')
     calls = []
+    interrupts = [signal.SIGINT, *([signal.SIGBREAK] if hasattr(signal, 'SIGBREAK') else [])]
+    previous = {number: signal.getsignal(number) for number in interrupts}
     def child(command: list[str], *, env: dict[str, str]) -> int:
         calls.append(command)
         assert env['PYTHONPATH'].split(';') == [str(Path.cwd()), str(Path('relative').resolve()), str(tmp_path)]
+        for number in interrupts:
+            handler = signal.getsignal(number)
+            assert callable(handler)
+            handler(number, None)  # The launcher must leave time for the child to clean up.
         return 23
     monkeypatch.setattr(subprocess, 'call', child)
     assert safe_runner.relaunch_run([command, '--model', 'm']) == 23
     assert len(calls) == 1
+    assert {number: signal.getsignal(number) for number in interrupts} == previous
 
 
 @pytest.mark.parametrize(('platform', 'executable', 'argv'), [

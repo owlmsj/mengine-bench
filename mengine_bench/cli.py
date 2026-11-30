@@ -6,9 +6,11 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
 from collections.abc import Sequence
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -126,6 +128,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         exit_code = relaunch_run(argv)
         if exit_code is not None:
             return exit_code
+        with ExitStack() as handlers:
+            # #233: unwind task cleanup on termination and on the Windows Ctrl-Break console event.
+            for signum in (signal.SIGTERM, getattr(signal, "SIGBREAK", None)):
+                if signum is not None:
+                    previous = signal.signal(signum, signal.default_int_handler)
+                    handlers.callback(signal.signal, signum, previous)
+            return _redo(args) if args.command == "redo" else _run(args)
     if args.command == "list":
         for task in catalog.all_tasks():
             print(f"{task.id}\t{task.category}\t{task.summary}")
@@ -155,9 +164,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _judge_calibrate(args)
     if args.command == "analyze":
         return _analyze(args.results, args.version or major_minor(__version__))
-    if args.command == "redo":
-        return _redo(args)
-    return _run(args)
+    raise AssertionError(f"unknown command {args.command!r}")
 
 
 def _redo(args: argparse.Namespace) -> int:

@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from collections.abc import Sequence
+from contextlib import ExitStack
 from pathlib import Path
+from types import FrameType
 
 RUN_CODE = "import sys; from mengine_bench.cli import main; sys.exit(main(sys.argv[1:]))"
+
+
+def _wait_for_runner(_signum: int, _frame: FrameType | None) -> None:
+    # #233: the child shares the console and handles the event. Interrupting subprocess.call
+    # here would kill the child before it could finish unwinding its workspace cleanup.
+    pass
 
 
 def runner_command(argv: Sequence[str], base_executable: str) -> list[str]:
@@ -34,4 +43,9 @@ def relaunch_run(argv: Sequence[str]) -> int | None:
         return None
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(str(Path(entry).resolve()) for entry in sys.path)
-    return subprocess.call(command, env=env)
+    with ExitStack() as handlers:
+        for signum in (signal.SIGINT, getattr(signal, "SIGBREAK", None)):
+            if signum is not None:
+                previous = signal.signal(signum, _wait_for_runner)
+                handlers.callback(signal.signal, signum, previous)
+        return subprocess.call(command, env=env)
