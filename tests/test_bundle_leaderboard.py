@@ -556,3 +556,29 @@ def test_summary_shows_each_models_best_newest_version_run_first_256(tmp_path: P
         "n/a | [run](results/other/summary.md) (bench 2.7) |"]
     assert "old-model" not in summary and "v17-model" not in summary
     assert text.index("## Summary: best run per model") < text.index("| # | Score | Setup |")
+
+
+@pytest.mark.parametrize(("finetune", "label"), [
+    ("alice/Example-7B-editor-adapted rev abc123 (LoRA r32), thinking off", "editor-adapted"),
+    ("alice-qlora pilot5-data5 (LoRA r16, SFT 377 ex)", "alice-qlora pilot5-data5"),
+    ("support-adapter", "support-adapter"),
+])
+def test_leaderboard_labels_finetunes_with_the_same_model_id_263(tmp_path: Path, finetune: str, label: str) -> None:
+    results = tmp_path / "results"
+    _write_result(results, "base", 70.0, model="same-model")
+    adapted = _write_result(results, "adapted", 80.0, model="same-model") / "result.json"
+    result = json.loads(adapted.read_text(encoding="utf-8"))
+    result["config"]["finetune"] = finetune
+    adapted.write_text(json.dumps(result), encoding="utf-8")
+
+    markdown = leaderboard.build_leaderboard(results, tmp_path).markdown
+    summary, _, ranking = markdown.partition("## Ranking")
+    summary_rows = [line for line in summary.splitlines() if "[run](" in line]
+    assert len(summary_rows) == 2
+    assert f"| same-model + {label} |" in summary_rows[0] and "results/adapted/" in summary_rows[0]
+    assert "| same-model |" in summary_rows[1] and "results/base/" in summary_rows[1]
+
+    ranking_rows = [line for line in ranking.split("<details>", 1)[0].splitlines() if "[run](" in line]
+    assert len(ranking_rows) == 2
+    assert f"| same-model + {label} high<br>" in ranking_rows[0] and "results/adapted/" in ranking_rows[0]
+    assert "| same-model high<br>" in ranking_rows[1] and "results/base/" in ranking_rows[1]
