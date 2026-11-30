@@ -27,7 +27,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from mengine_bench.core import CheckResult, EvalTask, TraceCheck, saw
+from mengine_bench.core import CheckResult, EvalTask, TraceCheck, remove_tree, saw
 from mengine_bench.runner import process
 from mengine_bench.runner.agents import Agent, AgentError, Usage, partial_answer, split_jsonl, sum_usage
 from mengine_bench.runner.infra_faults import task_infra_fault
@@ -194,26 +194,34 @@ def run_task(task: EvalTask, agent: Agent, root: Path, fresh_root: Path | None =
     """`fresh_root` hosts fresh-session workspaces (default: system temp)."""
     root.mkdir(parents=True, exist_ok=False)
     window = TaskWindow()
+    fresh_dirs: list[Path] = []
     try:
-        record = _run_and_grade(task, agent, root, fresh_root)
+        record = _run_and_grade(task, agent, root, fresh_root, fresh_dirs)
     finally:
-        left = window.sweep()
+        try:
+            left = window.sweep()
+        finally:
+            # #233: sweep processes first so they release Windows file handles. Only touch this task's dirs.
+            for path in fresh_dirs:
+                if path.exists():
+                    remove_tree(path)
     record.left_running = left
     add_cleanup_check(task, record)
     return record
 
 
-def _run_and_grade(task: EvalTask, agent: Agent, root: Path, fresh_root: Path | None) -> TaskRunRecord:
+def _run_and_grade(task: EvalTask, agent: Agent, root: Path, fresh_root: Path | None,
+                   fresh_dirs: list[Path]) -> TaskRunRecord:
     # #59: alone in a temp root. Next to prompts and transcripts, in a folder named step-0 under the task id, three
     # runs delivered to `../` and the document an answer-only task hides stayed one `..` away.
-    workspace = _isolated_workspace(fresh_root)
+    workspace = _isolated_workspace(fresh_root, fresh_dirs)
     task.setup(workspace)
     initial_files = {**snapshot(workspace), "AGENTS.md": WORKSPACE_RULES.encode("utf-8")}
     record = TaskRunRecord(task_id=task.id, initial_files=initial_files)
     try:
         # A site task has one step (EvalTask), so its server lives exactly as long as the agent's turn.
         with serve_site(task.site, workspace) as site:
-            workspace, workspace_index = _run_steps(task, agent, root, fresh_root, workspace, record,
+            workspace, workspace_index = _run_steps(task, agent, root, fresh_root, fresh_dirs, workspace, record,
                                                     site.url if site else None)
             if site is not None:
                 record.left_open_tabs = end_pages(site)
@@ -224,14 +232,14 @@ def _run_and_grade(task: EvalTask, agent: Agent, root: Path, fresh_root: Path | 
     return record
 
 
-def _run_steps(task: EvalTask, agent: Agent, root: Path, fresh_root: Path | None, workspace: Path,
-               record: TaskRunRecord, site_url: str | None) -> tuple[Path, int]:
+def _run_steps(task: EvalTask, agent: Agent, root: Path, fresh_root: Path | None, fresh_dirs: list[Path],
+               workspace: Path, record: TaskRunRecord, site_url: str | None) -> tuple[Path, int]:
     """Every step in turn, stopping at the first failure; returns the last workspace and its step index."""
     workspace_index = 0
     for index, step in enumerate(task.steps):
         try:
             if index:
-                fresh = fresh_workspace(workspace, step.carry, fresh_root)
+                fresh = fresh_workspace(workspace, step.carry, fresh_root, fresh_dirs)
                 settle_workspace(workspace, root, workspace_index)
                 workspace, workspace_index = fresh, index
             prompt = render_prompt(task, index, workspace, root / "hidden" / str(index), site_url)
@@ -248,19 +256,21 @@ def _run_steps(task: EvalTask, agent: Agent, root: Path, fresh_root: Path | None
     return workspace, workspace_index
 
 
-def _isolated_workspace(fresh_root: Path | None) -> Path:
-    workspace = Path(tempfile.mkdtemp(prefix="mengine-bench-fresh-", dir=fresh_root)) / "workspace"
+def _isolated_workspace(fresh_root: Path | None, fresh_dirs: list[Path]) -> Path:
+    fresh_dir = Path(tempfile.mkdtemp(prefix="mengine-bench-fresh-", dir=fresh_root))
+    fresh_dirs.append(fresh_dir)
+    workspace = fresh_dir / "workspace"
     workspace.mkdir()
     return workspace
 
 
-def fresh_workspace(previous: Path, carry: tuple[str, ...], fresh_root: Path | None) -> Path:
+def fresh_workspace(previous: Path, carry: tuple[str, ...], fresh_root: Path | None, fresh_dirs: list[Path]) -> Path:
     """New workspace holding only `carry` from `previous`, under its own temp root.
 
     A carried path the agent never wrote is skipped: the next step then fails
     on its own merits instead of the runner crashing.
     """
-    target = _isolated_workspace(fresh_root)
+    target = _isolated_workspace(fresh_root, fresh_dirs)
     for relative in carry:
         source = previous / relative
         dest = target / relative

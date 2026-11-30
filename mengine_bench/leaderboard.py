@@ -13,6 +13,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import re
 import statistics
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -102,7 +103,7 @@ OLDER_RUNS_SUMMARY = f"Older runs of ranked setups (beyond the {RUNS_RANKED_PER_
 CONSISTENCY_SUMMARY = "Consistency of setups with several ranked runs"
 # #256 (owner, 2026-11-19): each model's best run on top, today's formula only, newest bench version first.
 SUMMARY_COLUMNS = ("#", "Score", "Model", "Best setup", "Date", "Correct %", "Judge", "Time", "Cost", "Run")
-SUMMARY_HEADER = ("## Summary: best run per model\n\nOne row per model, today's Score formula: its best run on bench "
+SUMMARY_HEADER = ("## Summary: best run per model\n\nOne row per model or fine-tune, today's Score formula: its best run on bench "
                   "{current} when it has one, else its best ranked run of an older version (marked on the run). "
                   "Every run is in the ranking below.\n")
 COST_LEGEND = ("Cost: `$x` as the harness reported it, `~$x` estimated from the run's tokens at API list prices, "
@@ -286,12 +287,29 @@ def _cells_line(cells: list[str]) -> str:
     return "| " + " | ".join(cell.replace("|", "/") for cell in cells) + " |"
 
 
+def _finetune_label(config: object) -> str:
+    finetune = config.get("finetune") if isinstance(config, dict) else None
+    if not isinstance(finetune, str):
+        return ""
+    # #263: published records use either owner/model-size-adapter rev SHA or a legacy name with notes.
+    name = finetune.partition(" rev ")[0].partition(" (")[0].strip()
+    if "/" not in name:
+        return name
+    return re.sub(r"^.+?-\d+(?:\.\d+)?[BbMm]-", "", name.rsplit("/", 1)[1])
+
+
+def _model_label(model: str, config: object) -> str:
+    finetune = _finetune_label(config)
+    return f"{model} + {finetune}" if finetune else model
+
+
 def _row(rank: int, entry: RankedBundle) -> str:
     row = entry.result
     agent, totals = row["agent"], row["totals"]
     assert isinstance(agent, dict) and isinstance(totals, dict)
     harness = f"{agent['name']} {agent.get('version') or ''}".strip()
-    setup = f"{agent['model']} {_fmt(agent.get('effort'))}<br>{harness}"
+    model = _model_label(str(agent["model"]), row.get("config"))
+    setup = f"{model} {_fmt(agent.get('effort'))}<br>{harness}"
     return _cells_line([str(rank), f"**{_fmt(entry.score)}**", setup, str(row.get("date") or "-"),
                         _fmt(totals.get("correct")),
                         f"{totals.get('solved')}/{totals.get('total')}", _fmt(totals.get("judge")),
@@ -375,10 +393,10 @@ def _consistency(entries: list[RankedBundle]) -> str:
 
 
 def best_run_per_model(ranked: list[RankedBundle]) -> list[RankedBundle]:
-    """#256: per model, the best-scoring run of its newest ranked bench major.minor, sorted by Score."""
-    newest: dict[str, tuple[tuple[int, ...], RankedBundle]] = {}
+    """#256/#263: each model or fine-tune's best run of its newest ranked bench major.minor, sorted by Score."""
+    newest: dict[tuple[str, str], tuple[tuple[int, ...], RankedBundle]] = {}
     for entry in ranked:
-        model = preset_key(entry.result)[1]
+        model = (preset_key(entry.result)[1], _finetune_label(entry.result.get("config")))
         version = _version_key(major_minor(entry.result.get("bench_version")))
         kept = newest.get(model)
         if kept is None or version > kept[0] or (version == kept[0] and _by_score(entry) < _by_score(kept[1])):
@@ -391,7 +409,8 @@ def _summary_row(rank: int, entry: RankedBundle) -> str:
     agent, totals = row["agent"], row["totals"]
     assert isinstance(agent, dict) and isinstance(totals, dict)
     harness = f"{agent['name']} {agent.get('version') or ''}".strip()
-    return _cells_line([str(rank), f"**{_fmt(entry.score)}**", str(agent["model"]),
+    model = _model_label(str(agent["model"]), row.get("config"))
+    return _cells_line([str(rank), f"**{_fmt(entry.score)}**", model,
                         f"{_fmt(agent.get('effort'))}<br>{harness}", str(row.get("date") or "-"),
                         _fmt(totals.get("correct")), _fmt(totals.get("judge")), time_text(totals.get("time_s")),
                         run_cost_text(row), _run_cell(entry)])

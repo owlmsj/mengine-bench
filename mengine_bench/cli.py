@@ -6,16 +6,18 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
 from collections.abc import Sequence
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
 from mengine_bench import __version__, catalog
 from mengine_bench.analyze import render_analysis
 from mengine_bench.anchors import MIN_GAP, run_anchors
-from mengine_bench.bundle import bundle_leaks, run_scope, write_bundle
+from mengine_bench.bundle import bundle_leaks, finish_bundle, run_scope, write_partial_bundle
 from mengine_bench.bundle_judge import judge_bundle
 from mengine_bench.judge_calibrate import calibrate, parse_votes
 from mengine_bench.core import EvalTask, remove_tree, scratch_root
@@ -126,6 +128,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         exit_code = relaunch_run(argv)
         if exit_code is not None:
             return exit_code
+        with ExitStack() as handlers:
+            # #233: unwind task cleanup on termination and on the Windows Ctrl-Break console event.
+            for signum in (signal.SIGTERM, getattr(signal, "SIGBREAK", None)):
+                if signum is not None:
+                    previous = signal.signal(signum, signal.default_int_handler)
+                    handlers.callback(signal.signal, signum, previous)
+            return _redo(args) if args.command == "redo" else _run(args)
     if args.command == "list":
         for task in catalog.all_tasks():
             print(f"{task.id}\t{task.category}\t{task.summary}")
@@ -155,9 +164,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _judge_calibrate(args)
     if args.command == "analyze":
         return _analyze(args.results, args.version or major_minor(__version__))
-    if args.command == "redo":
-        return _redo(args)
-    return _run(args)
+    raise AssertionError(f"unknown command {args.command!r}")
 
 
 def _redo(args: argparse.Namespace) -> int:
@@ -335,11 +342,22 @@ def _run(args: argparse.Namespace) -> int:
     evidence = JudgeEvidence()
     settings = RunSettings(model=args.model, effort=args.effort, submitter=args.submitter, price=price,
                            config=config)
-    results = run_tasks(tasks, agent, settings, work, evidence)
     transcripts = {task.id: work / task.id / "transcripts" for task in tasks}
+    partial: Path | None = None
+    artifact_fields: dict[str, dict[str, object]] = {}
+
+    def checkpoint(results: dict[str, object]) -> None:
+        nonlocal partial
+        scope = run_scope(work, local_names().allowing(args.submitter))
+        partial = write_partial_bundle(results, args.out, transcripts, scope, evidence.packets, evidence.deliverables,
+                                       evidence.evidence, evidence.workspaces, artifact_fields)
+
+    results = run_tasks(tasks, agent, settings, work, evidence, checkpoint=checkpoint)
     scope = run_scope(work, local_names().allowing(args.submitter))
-    bundle = write_bundle(results, args.out, transcripts, scope, evidence.packets, evidence.deliverables,
-                          evidence.evidence, evidence.workspaces)
+    bundle = finish_bundle(results, args.out, transcripts, scope, evidence.packets, evidence.deliverables,
+                           evidence.evidence, evidence.workspaces, partial)
+    if partial is not None:
+        remove_tree(partial)
     totals = results["totals"]
     assert isinstance(totals, dict)
     print(f"correct {totals['correct']}% solved {totals['solved']}/{totals['total']} time "
