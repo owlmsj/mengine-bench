@@ -16,6 +16,7 @@ from mengine_bench.runner import task_run
 
 SCRIPT_ERROR = visual.SCRIPT_ERROR_CHECK
 DRAWS = visual.DRAWS_CHECK
+EMPTY_CANVAS = Path(__file__).parent / "fixtures" / "page-checks" / "empty-canvas.html"
 
 
 def _probe(status: str = visual.RENDERED, errors: tuple[str, ...] = (), png_bytes: int = 50_000):
@@ -77,12 +78,62 @@ def test_no_page_runs_no_browser(tmp_path: Path) -> None:
     assert result.checks == [] and result.notes == []
 
 
-def test_only_the_pages_own_uncaught_errors_count() -> None:
-    log = ['[1:2:INFO:CONSOLE:1] "Uncaught TypeError: boom", source: file:///C:/work/index.html (1)',
-           '[1:2:INFO:CONSOLE(1)] "Uncaught (in promise) Error: late", source: file:///C:/work/index.html (9)',
-           '[1:2:INFO:CONSOLE:6] "Uncaught Error: from an extension", source: chrome-extension://abc/bg.js (6)',
-           '[1:2:INFO:CONSOLE:7] "just a log line", source: file:///C:/work/index.html (7)']
-    assert visual.page_errors(log) == ["Uncaught TypeError: boom", "Uncaught (in promise) Error: late"]
+def test_only_the_pages_own_errors_count() -> None:
+    def context(context_id: int, origin: str, frame: str = "main", default: bool = True) -> dict:
+        return {"method": "Runtime.executionContextCreated", "params": {"context": {
+            "id": context_id, "origin": origin, "auxData": {"frameId": frame, "isDefault": default},
+        }}}
+
+    def voice(context_id: int, level: str, message: str) -> dict:
+        return {"method": "Runtime.consoleAPICalled", "params": {
+            "executionContextId": context_id, "type": level, "args": [{"type": "string", "value": message}],
+        }}
+
+    def exception(context_id: int, message: str) -> dict:
+        return {"method": "Runtime.exceptionThrown", "params": {"exceptionDetails": {
+            "executionContextId": context_id, "text": message,
+        }}}
+
+    events = [context(1, "file://"), context(2, "chrome-extension://abc", default=False), context(3, "file://", "other"),
+              exception(1, "Uncaught TypeError: boom"), exception(1, "Uncaught (in promise) Error: late"),
+              exception(2, "Uncaught Error: from an extension"), voice(2, "error", "extension console error"),
+              voice(3, "error", "other frame console error"), voice(1, "log", "just a log line"),
+              voice(1, "warning", "Uncaught warning"), voice(1, "error", "page console error")]
+    assert visual.page_errors(events, "main") == (
+        "Uncaught TypeError: boom", "Uncaught (in promise) Error: late", "page console error",
+    )
+
+
+@pytest.fixture(scope="module")
+def empty_canvas_checks() -> CheckResult:
+    if visual.find_browser() is None:
+        pytest.skip("no Chromium-family browser on PATH")
+    result = CheckResult()
+    visual.add_page_checks(result, EMPTY_CANVAS, cdn_reachable=lambda: True)
+    return result
+
+
+def test_327_empty_canvas_console_error_fails(empty_canvas_checks: CheckResult) -> None:
+    assert dict(empty_canvas_checks.checks)[SCRIPT_ERROR] is False
+    assert "camera is not an instance" in empty_canvas_checks.details[SCRIPT_ERROR]
+
+
+def test_327_empty_canvas_with_title_fails(empty_canvas_checks: CheckResult) -> None:
+    assert dict(empty_canvas_checks.checks)[DRAWS] is False
+
+
+@pytest.mark.skipif(visual.find_browser() is None, reason="no Chromium-family browser on PATH")
+@pytest.mark.parametrize(("clear_color", "draws"), [(None, True), ("239/255, 227/255, 198/255, 1", False)],
+                         ids=["blue", "same-as-background"])
+def test_327_webgl_pixels_and_warning(tmp_path: Path, clear_color: str | None, draws: bool) -> None:
+    page = tmp_path / EMPTY_CANVAS.name
+    source = EMPTY_CANVAS.read_text(encoding="utf-8").replace("location.hash === '#draw'", "true")
+    if clear_color is not None:
+        source = source.replace("0.1, 0.25, 0.55, 1", clear_color)
+    page.write_text(source, encoding="utf-8")
+    result = CheckResult()
+    visual.add_page_checks(result, page, cdn_reachable=lambda: False)
+    assert result.checks == [(SCRIPT_ERROR, True), (DRAWS, draws)], result.details
 
 
 def _fake_browser(tmp_path: Path, stderr_line: str, png_size: int) -> list[str]:
@@ -95,11 +146,24 @@ def _fake_browser(tmp_path: Path, stderr_line: str, png_size: int) -> list[str]:
     return [sys.executable, "-I", str(script)]
 
 
-def test_the_probe_reads_the_browser_log_and_the_screenshot_size(tmp_path: Path) -> None:
-    argv = _fake_browser(tmp_path, '[1:2:INFO:CONSOLE:1] "Uncaught Error: boom", source: file:///x/index.html (1)', 777)
-    found = visual.probe_page(_page(tmp_path), argv)
-    assert found == visual.PageProbe(visual.RENDERED, ("Uncaught Error: boom",), 777)
-    assert found.png == b"x" * 777, "the screenshot reaches the composition check (#164)"
+def test_the_render_reads_the_browser_log_and_the_screenshot_size(tmp_path: Path) -> None:
+    line = '[1:2:INFO:CONSOLE:1] "Uncaught Error: boom", source: file:///x/index.html (1)'
+    argv = _fake_browser(tmp_path, line, 777)
+    console: list[str] = []
+    shot = tmp_path / "shot.png"
+    assert visual.render_headless(_page(tmp_path), shot, browser_argv=argv, console=console) == visual.RENDERED
+    assert console == [line]
+    assert shot.read_bytes() == b"x" * 777
+
+
+@pytest.mark.skipif(visual.find_browser() is None, reason="no Chromium-family browser on PATH")
+def test_327_the_probe_keeps_uncaught_exceptions_and_the_png(tmp_path: Path) -> None:
+    page = _page(tmp_path)
+    page.write_text("<!doctype html><script>throw new Error('boom');</script>", encoding="utf-8")
+    found = visual.probe_page(page)
+    assert found.status == visual.RENDERED and found.errors == ("Error: boom",)
+    assert found.png_bytes == len(found.png) and found.png.startswith(b"\x89PNG\r\n\x1a\n")
+    assert found.canvas_draws is None
 
 
 def _graded(task_id: str, tmp_path: Path) -> tuple[object, task_run.TaskRunRecord]:
@@ -222,3 +286,14 @@ def test_the_gold_scene_renders_with_the_print_composition(tmp_path: Path) -> No
     visual.add_page_checks(result, tmp_path / task.render_target, composition=PRINT)
     assert result.checks == [(SCRIPT_ERROR, True), (DRAWS, True)], result.details
     assert any(note.startswith(visual.COMPOSITION_CHECK) for note in result.notes)
+
+
+@pytest.mark.skipif(visual.find_browser() is None, reason="no Chromium-family browser on PATH")
+@pytest.mark.parametrize("task_id", ["web-mondrian-landing", "web-word-universe"])
+def test_327_gold_pages_pass_mechanical_checks(tmp_path: Path, task_id: str) -> None:
+    task = next(item for item in catalog.all_tasks() if item.id == task_id)
+    task.setup(tmp_path)
+    task.reference(tmp_path)
+    result = CheckResult()
+    visual.add_page_checks(result, tmp_path / task.render_target)
+    assert result.checks == [(SCRIPT_ERROR, True), (DRAWS, True)], (result.details, result.notes)

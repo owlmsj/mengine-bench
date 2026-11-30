@@ -7,11 +7,13 @@ screenshots for the rendered-look part of its rubric; a blank page scores low th
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import functools
 import io
+import json
 import os
 import platform
-import re
 import shutil
 import socket
 import subprocess
@@ -20,14 +22,17 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO
+from typing import IO, TYPE_CHECKING
 
 import psutil
-from PIL import Image
+from PIL import Image, ImageChops
 
 from mengine_bench.core import CheckResult, saw
 from mengine_bench.redact import PathScope, local_names, redact_paths, redact_text
 from mengine_bench.runner.process import kill_tree
+
+if TYPE_CHECKING:
+    from mengine_bench.play import CdpSession
 
 RENDERED = "rendered"
 NO_BROWSER = "no browser"
@@ -188,28 +193,124 @@ def _screenshot(browser_argv: list[str], profile: Path, html: Path, png: Path, b
 
 @dataclass(frozen=True)
 class PageProbe:
-    """One run of a page: how the render ended, its own script errors, and the screenshot's size."""
+    """One run of a page: its script errors, screenshot and visible canvas output."""
 
     status: str
     errors: tuple[str, ...] = ()
     png_bytes: int = 0
     # #164: the screenshot itself, for the composition check; left out of ==, a run is compared by what it says.
     png: bytes = field(default=b"", repr=False, compare=False)
-
-
-def page_errors(console: Sequence[str]) -> list[str]:
-    """Uncaught errors of the page itself; a browser extension logs to the same stream."""
-    found = (re.search(r'CONSOLE\S*\] "(Uncaught .*)", source: file:', line) for line in console)
-    return [match.group(1) for match in found if match]
+    canvas_draws: bool | None = None
 
 
 def probe_page(html: Path, browser_argv: Sequence[str] | None = None) -> PageProbe:
-    console: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="mengine-bench-probe-") as tmp:
-        png = Path(tmp) / "page.png"
-        status = render_headless(html, png, browser_argv=browser_argv, console=console)
-        shot = png.read_bytes() if png.is_file() else b""
-    return PageProbe(status, tuple(page_errors(console)), len(shot), shot)
+    from mengine_bench.play import CdpError, CdpSession, CdpSocket, _devtools_port, _page_socket_url
+
+    if not html.is_file():
+        return PageProbe(f"{RENDER_FAILED}: no html file {html.name}")
+    if browser_argv is None:
+        browser = find_browser()
+        if browser is None:
+            return PageProbe(NO_BROWSER)
+        browser_argv = [browser]
+    profile = Path(tempfile.mkdtemp(prefix="mengine-bench-browser-"))
+    # #327: Chromium's stderr labels console.log, console.warn and console.error as INFO.
+    flags = [flag for flag in headless_browser_flags(platform.system(), _running_as_root())
+             if not flag.startswith("--virtual-time-budget=")]
+    argv = [*browser_argv, *flags, "--remote-debugging-port=0", f"--user-data-dir={profile}", "about:blank"]
+    proc = None
+    sock = None
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        sock = CdpSocket(_page_socket_url(_devtools_port(profile, proc)))
+        session = CdpSession(sock)
+        session.call("Page.enable")
+        session.call("Runtime.enable")
+        session.call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
+        frame = session.call("Page.navigate", url=html.resolve().as_uri())["frameId"]
+        session.call("Emulation.setVirtualTimePolicy", policy="pauseIfNetworkFetchesPending", budget=DEFAULT_BUDGET_MS)
+        deadline = time.monotonic() + RENDER_TIMEOUT_S
+        budget_expired = any(event["method"] == "Emulation.virtualTimeBudgetExpired" for event in session.events)
+        while not budget_expired:
+            if time.monotonic() >= deadline:
+                return PageProbe(f"{RENDER_FAILED}: virtual time budget did not finish within {RENDER_TIMEOUT_S}s")
+            event = json.loads(sock.recv_text())
+            if event.get("method") == "Emulation.virtualTimeBudgetExpired":
+                break
+            if "method" in event:
+                session.events.append(event)
+        shot = base64.b64decode(session.call("Page.captureScreenshot", format="png")["data"])
+        errors = page_errors(session.events, frame)
+        canvas_draws = _canvas_draws(session, frame, shot)
+        return PageProbe(RENDERED, errors, len(shot), shot, canvas_draws)
+    except (CdpError, OSError, ValueError) as error:
+        return PageProbe(f"{RENDER_FAILED}: {type(error).__name__}")
+    finally:
+        if sock is not None:
+            with contextlib.suppress(CdpError, OSError, ValueError):
+                CdpSession(sock).call("Browser.close")
+            sock.close()
+        if proc is not None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=BROWSER_EXIT_WAIT_S)
+        _stop_profile_processes(profile)
+        if proc is not None and proc.poll() is None:
+            kill_tree(proc.pid)
+            proc.wait()
+        _remove_profile(profile)
+
+
+def page_errors(events: Sequence[Mapping[str, object]], frame: str) -> tuple[str, ...]:
+    """Uncaught exceptions and console errors from the page's own script context."""
+    from mengine_bench.play import _exception_text
+
+    contexts = set()
+    errors = []
+    for event in events:
+        params = event.get("params")
+        if not isinstance(params, dict):
+            continue
+        method = event["method"]
+        if method == "Runtime.executionContextCreated":
+            context = params["context"]
+            info = context.get("auxData", {})
+            if info.get("isDefault") and info.get("frameId") == frame and context["origin"].startswith("file:"):
+                contexts.add(context["id"])
+        elif method == "Runtime.consoleAPICalled" and params.get("type") == "error":
+            if params.get("executionContextId") in contexts:
+                errors.append(" ".join(str(arg.get("value", arg.get("description", arg["type"])))
+                                       for arg in params["args"]) or "console.error()")
+        elif method == "Runtime.exceptionThrown":
+            if params["exceptionDetails"].get("executionContextId") in contexts:
+                errors.append(_exception_text(event))
+    return tuple(errors)
+
+
+def _canvas_draws(session: CdpSession, frame: str, shot: bytes) -> bool | None:
+    # #327: compare against the same page with empty canvas backing stores, preserving CSS and HTML overlays.
+    # Reading WebGL backing pixels after presentation can return a cleared buffer, so use the compositor.
+    world = session.call("Page.createIsolatedWorld", frameId=frame)["executionContextId"]
+    empty = session.call("Runtime.evaluate", contextId=world, returnByValue=True, expression="""(() => {
+        const canvases = Array.from(document.querySelectorAll('canvas'));
+        const boxes = canvases.map(canvas => {
+            const {left, top, right, bottom} = canvas.getBoundingClientRect();
+            return [Math.floor(left), Math.floor(top), Math.ceil(right), Math.ceil(bottom)];
+        });
+        for (const canvas of canvases) canvas.replaceWith(canvas.cloneNode(true));
+        return boxes;
+    })()""")
+    boxes = empty["result"]["value"]
+    if not boxes:
+        return None
+    backdrop = base64.b64decode(session.call("Page.captureScreenshot", format="png")["data"])
+    with Image.open(io.BytesIO(shot)) as rendered, Image.open(io.BytesIO(backdrop)) as blank:
+        difference = ImageChops.difference(rendered.convert("RGB"), blank.convert("RGB"))
+        for left, top, right, bottom in boxes:
+            left, top = max(0, left), max(0, top)
+            right, bottom = min(difference.width, right), min(difference.height, bottom)
+            if left < right and top < bottom and difference.crop((left, top, right, bottom)).getbbox():
+                return True
+    return False
 
 
 def _blue_layout(image: Image.Image) -> list[float]:
@@ -273,12 +374,17 @@ def add_page_checks(result: CheckResult, html: Path, probe: Callable[[Path], Pag
     if page.status != RENDERED:
         result.notes.append(f"page not run: {page.status}")
         return
-    blank = page.png_bytes <= BLANK_PAGE_MAX_BYTES
-    if blank and not page.errors and not cdn_reachable():
+    if page.canvas_draws is None:
+        blank = page.png_bytes <= BLANK_PAGE_MAX_BYTES
+        detail = f"the screenshot has {page.png_bytes} bytes, a blank page has about 5850"
+    else:
+        blank = not page.canvas_draws
+        detail = "canvas pixels match the page background" if blank else ""
+    if page.canvas_draws is None and blank and not page.errors and not cdn_reachable():
         result.notes.append(f"page not run: the {THREE_CDN_HOST} CDN is out of reach")
         return
     result.add(SCRIPT_ERROR_CHECK, not page.errors, " | ".join(page.errors[:2]))
-    result.add(DRAWS_CHECK, not blank, f"the screenshot has {page.png_bytes} bytes, a blank page has about 5850")
+    result.add(DRAWS_CHECK, not blank, detail)
     if composition is None or not page.png:
         return
     # #164: token and palette checks gave 100% to a spire and to a pillar that the judge found unrecognisable.
