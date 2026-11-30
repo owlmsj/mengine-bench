@@ -27,12 +27,14 @@ import subprocess
 import tarfile
 import tempfile
 from collections.abc import Mapping, MutableMapping
+from itertools import groupby
 from pathlib import Path
 
 from mengine_bench.redact import (
     LocalNames, PathScope, find_leaks, find_leak_strings, leak_matches, local_names, redact_paths, redact_text, redact_value,
 )
 from mengine_bench.report import render_summary
+from mengine_bench.runner.agents import split_jsonl
 from mengine_bench.runner.task_run import BROWSER_PROFILE_DIRS
 
 RESULT_NAME = "result.json"
@@ -104,6 +106,57 @@ def _gzip(raw: bytes) -> bytes:
     return buffer.getvalue()
 
 
+def _agy_delta_event(line: str) -> tuple[tuple[object, int] | None, dict[str, object], dict[str, object]]:
+    events = split_jsonl(line) if '"text_delta"' in line else []
+    if events and (event := events[0]).get("event") == "step_update":
+        step = event.get("step_update")
+        if (isinstance(step, dict) and step.get("step_type") == "agent_response"
+                and isinstance(index := step.get("step_index"), int) and isinstance(step.get("text_delta"), str)):
+            return (step.get("conversation_id", event.get("conversation_id")), index), event, step
+    return None, {}, {}
+
+
+def _join_agy_text_deltas(text: str) -> str:
+    """#255: restore word and path boundaries before applying the normal redaction rules."""
+    if '"text_delta"' not in text:
+        return text
+    lines = text.split("\n")
+    events = ((index, *_agy_delta_event(line)) for index, line in enumerate(lines))
+    for key, updates in groupby(events, key=lambda update: update[1]):
+        if key is None:
+            continue
+        group = list(updates)
+        if len(group) < 2:
+            continue
+        joined = "".join(step["text_delta"] for _, _, _, step in group)
+        # Keep all the update records and their metadata, including usage and state.
+        for offset, (index, _, event, step) in enumerate(group):
+            step["text_delta"] = joined if offset == 0 else ""
+            # JSON can encode lone surrogates; keep those escaped when rewriting a UTF-8 transcript.
+            lines[index] = json.dumps(event, ensure_ascii=False).encode("utf-8", "backslashreplace").decode("utf-8")
+    return "\n".join(lines)
+
+
+def _join_agy_field(record: Mapping[str, object], field: str) -> Mapping[str, object]:
+    text = record.get(field)
+    if isinstance(text, str) and (joined := _join_agy_text_deltas(text)) != text:
+        return {**record, field: joined}
+    return record
+
+
+def _join_agy_json_field(text: str, field: str) -> str:
+    if '"text_delta' not in text:
+        return text
+    try:
+        record = json.loads(text)
+    except json.JSONDecodeError:
+        return text
+    if not isinstance(record, dict):
+        return text
+    joined = _join_agy_field(record, field)
+    return json.dumps(joined, ensure_ascii=False) if joined is not record else text
+
+
 def transcript_jsonl(transcripts: Path, scope: PathScope) -> bytes:
     """One JSON line per step and stream; raw output stays inside `text`."""
     lines: list[str] = []
@@ -112,7 +165,8 @@ def transcript_jsonl(transcripts: Path, scope: PathScope) -> bytes:
         match = _STEP_FILE.match(path.name)
         if match is None:
             continue
-        text = public_text(path.read_text(encoding="utf-8", errors="replace"), scope)
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        text = public_text(_join_agy_text_deltas(raw), scope)
         lines.append(json.dumps({"step": match["label"], "stream": match["stream"], "text": text},
                                 ensure_ascii=False))
     return ("\n".join(lines) + "\n" if lines else "").encode("utf-8")
@@ -163,6 +217,7 @@ def _write_bundle(results: MutableMapping[str, object], bundle_dir: Path, transc
         task["transcript"] = transcript
     for task_id, packet in (packets or {}).items():
         (bundle_dir / JUDGE_DIR).mkdir(exist_ok=True)
+        packet = _join_agy_field(packet, "transcript_tail")
         (bundle_dir / JUDGE_DIR / f"{task_id}.json").write_text(
             json.dumps(public_json(packet, scope), indent=1, ensure_ascii=False) + "\n", encoding="utf-8",
             newline="\n")
@@ -482,7 +537,13 @@ def bundle_leaks(bundle_dir: Path, names: LocalNames) -> dict[str, dict[str, int
         # #165: evidence is opaque bytes even with a .gz name; scan its text chunks like image deliverables.
         if path.suffix == ".gz" and relative.parts[0] != "evidence":
             raw = gzip.decompress(raw)
-        leaks = find_leaks(_without_png_pixels(raw).decode("utf-8", errors="replace"), names)
+        text = _without_png_pixels(raw).decode("utf-8", errors="replace")
+        if relative.parts[0] == "transcripts" and '"text_delta' in text:
+            text = _join_agy_text_deltas(text)
+            text = "\n".join(_join_agy_json_field(line, "text") for line in text.split("\n"))
+        elif len(relative.parts) == 2 and relative.parts[0] == JUDGE_DIR and path.suffix == ".json":
+            text = _join_agy_json_field(text, "transcript_tail")
+        leaks = find_leaks(text, names)
         if leaks:
             found[relative.as_posix()] = leaks
     return found

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import subprocess
@@ -20,6 +21,58 @@ from mengine_bench.redact import LocalNames, PathScope
 
 WAV_BYTES = b"RIFF\xff\x00WAVE human audio evidence"
 PDF_BYTES = b"%PDF-1.7\nHuman-only form contents\n%%EOF"
+
+
+def _agy_delta(text: str, index: int = 1, conversation: str = "session") -> str:
+    return json.dumps({"event": "step_update", "step_update": {
+        "step_type": "agent_response", "step_index": index, "conversation_id": conversation,
+        "state": "ACTIVE", "text_delta": text,
+    }}) + "\n"
+
+
+@pytest.mark.parametrize("prefix,separator,marker", [("", "/", "<USER>"), ("Z:\\Users\\", "\\", "<HOME>")])
+def test_bundle_redacts_split_agy_home_path_255(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str, separator: str, marker: str) -> None:
+    from mengine_bench import bundle as bundling
+
+    monkeypatch.setattr(bundling, "render_summary", lambda result: "summary")
+    suffix = separator.join(("", "AppData", "Local", ""))
+    stream = _agy_delta(prefix + "ali") + _agy_delta("cesmith" + suffix)
+    stream += _agy_delta(" preali") + _agy_delta("cesmithx")
+    source = tmp_path / "raw"
+    source.mkdir()
+    (source / "step-1.stdout.txt").write_text(stream, encoding="utf-8")
+    results = {"date": "2026-01-01", "agent": {"name": "agy", "model": "fake"}, "run_id": "privacy",
+               "tasks": [{"id": "test"}]}
+    names = LocalNames(user="alicesmith")
+    bundle = write_bundle(results, tmp_path / "bundles", {"test": source}, PathScope(names=names),
+                          packets={"test": {"transcript_tail": stream}})
+    transcript = json.loads(gzip.decompress((bundle / "transcripts/test.jsonl.gz").read_bytes()))["text"]
+    packet_tail = json.loads((bundle / "judge/test.json").read_text(encoding="utf-8"))["transcript_tail"]
+    for stored in (transcript, packet_tail):
+        events = [json.loads(line) for line in stored.splitlines()]
+        assert len(events) == 4 and all(event["step_update"]["state"] == "ACTIVE" for event in events)
+        combined = "".join(event["step_update"]["text_delta"] for event in events)
+        assert combined == marker + suffix + " prealicesmithx"
+    assert bundle_leaks(bundle, names) == {}
+
+
+def test_bundle_scans_split_agy_home_path_255(tmp_path: Path) -> None:
+    (tmp_path / "transcripts").mkdir()
+    (tmp_path / "judge").mkdir()
+    stream = _agy_delta("ali") + _agy_delta("cesmith/AppData/Local/")
+    separate = (_agy_delta("ali", index=2) + _agy_delta("cesmith", index=3)
+                + _agy_delta("ali", index=4) + _agy_delta("cesmith", index=4, conversation="other")
+                + _agy_delta("ali", index=5) + "intervening output\n" + _agy_delta("cesmith", index=5))
+    records = [{"step": "1", "stream": "stdout", "text": stream},
+               {"step": "2", "stream": "stdout", "text": separate + _agy_delta("ali")},
+               {"step": "3", "stream": "stdout", "text": _agy_delta("cesmith")}]
+    transcript = "\n".join(json.dumps(record) for record in records) + "\n"
+    (tmp_path / "transcripts/test.jsonl.gz").write_bytes(gzip.compress(transcript.encode("utf-8")))
+    (tmp_path / "judge/test.json").write_text(json.dumps({"transcript_tail": stream + separate}), encoding="utf-8")
+    assert bundle_leaks(tmp_path, LocalNames(user="alicesmith")) == {
+        "judge/test.json": {"user": 1}, "transcripts/test.jsonl.gz": {"user": 1},
+    }
 
 
 def test_workspace_archive_preserves_files_and_scans_members(tmp_path: Path) -> None:
