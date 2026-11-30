@@ -251,6 +251,8 @@ def render_summary(results: Mapping[str, object]) -> str:
     ]
     tokens = totals.get("tokens")
     stats = totals.get("stats")
+    if results.get("incomplete"):
+        lines.insert(2, "Incomplete run. Pending tasks: " + ", ".join(results["pending_tasks"]) + "\n")
     has_tokens = (isinstance(tokens, dict) and any(tokens.values())) or (
         isinstance(stats, dict) and bool(stats.get("generated_tokens")))
     if totals.get("cost_basis") == "n/a" and has_tokens:

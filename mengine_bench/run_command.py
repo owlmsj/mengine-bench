@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import shutil
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,20 +56,37 @@ class JudgeEvidence:
 
 
 def run_tasks(tasks: Sequence[EvalTask], agent: Agent, settings: RunSettings, work: Path,
-              evidence: JudgeEvidence) -> dict[str, object]:
+              evidence: JudgeEvidence,
+              *, checkpoint: Callable[[dict[str, object]], None] | None = None) -> dict[str, object]:
     """Run and grade every task; `evidence` collects the judge packets and deliverables."""
     started_at = _utc_now()
+    run_id = uuid.uuid4().hex[:8]
     outcomes: list[TaskOutcome] = []
     details: dict[str, TaskDetail] = {}
-    for task in tasks:
+    partial_meta = None
+    partial_environment: dict[str, object] = {}
+    partial_commit: dict[str, object] = {}
+
+    def metadata() -> RunMeta:
+        return RunMeta(date=datetime.now().strftime("%Y-%m-%d"), agent=agent.name, model=settings.model,
+                       effort=settings.effort, agent_version=agent.version(), run_id=run_id,
+                       started_at=started_at, finished_at=_utc_now(), submitter=settings.submitter,
+                       price=settings.price, config=settings.config)
+
+    for index, task in enumerate(tasks, start=1):
         outcome, details[task.id] = run_one_task(task, agent, work, evidence)
         outcomes.append(outcome)
+        if checkpoint is None or index == len(tasks):
+            continue
+        if partial_meta is None:
+            partial_meta = metadata()
+            partial_environment, partial_commit = collect_environment(), bench_commit()
+        partial = build_results(partial_meta, score_run(outcomes, settings.price), details,
+                                partial_environment, partial_commit)
+        partial.update(incomplete=True, pending_tasks=[pending.id for pending in tasks[index:]], finished_at=None)
+        checkpoint(partial)
     run = score_run(outcomes, settings.price)
-    meta = RunMeta(date=datetime.now().strftime("%Y-%m-%d"), agent=agent.name, model=settings.model,
-                   effort=settings.effort, agent_version=agent.version(), run_id=uuid.uuid4().hex[:8],
-                   started_at=started_at, finished_at=_utc_now(), submitter=settings.submitter,
-                   price=settings.price, config=settings.config)
-    return build_results(meta, run, details, collect_environment(), bench_commit())
+    return build_results(metadata(), run, details, collect_environment(), bench_commit())
 
 
 def run_one_task(task: EvalTask, agent: Agent, work: Path, evidence: JudgeEvidence) -> tuple[TaskOutcome, TaskDetail]:

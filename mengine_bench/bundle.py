@@ -129,13 +129,30 @@ def write_bundle(results: MutableMapping[str, object], out_root: Path, transcrip
                  workspaces: Mapping[str, Path] | None = None) -> Path:
     """Write the bundle for `results`; `transcripts` maps a task id to its raw transcript dir,
     `packets` holds the judge evidence; `deliverables` and human-only `evidence` map task ids to {relative path: file}."""
+    target = out_root / _bundle_name(results)
+    return _write_bundle(results, target, transcripts, scope, packets, deliverables, evidence, workspaces)
+
+
+def _bundle_name(results: Mapping[str, object]) -> str:
     agent = results["agent"]
-    tasks = results["tasks"]
-    assert isinstance(agent, dict) and isinstance(tasks, list)
-    name = bundle_dir_name(str(results["date"]), str(agent["name"]), str(agent["model"]),
+    assert isinstance(agent, dict)
+    return bundle_dir_name(str(results["date"]), str(agent["name"]), str(agent["model"]),
                            agent.get("effort"), str(results["run_id"]))
-    bundle_dir = out_root / name
+
+
+def _write_bundle(results: MutableMapping[str, object], bundle_dir: Path, transcripts: Mapping[str, Path],
+                  scope: PathScope, packets: Mapping[str, Mapping[str, object]] | None,
+                  deliverables: Mapping[str, Mapping[str, Path]] | None,
+                  evidence: Mapping[str, Mapping[str, Path]] | None, workspaces: Mapping[str, Path] | None,
+                  *, latest_task: str | None = None) -> Path:
+    tasks = results["tasks"]
+    assert isinstance(tasks, list)
     (bundle_dir / "transcripts").mkdir(parents=True, exist_ok=False)
+    if latest_task is not None:
+        tasks = [task for task in tasks if task["id"] == latest_task]
+        packets = {latest_task: packets[latest_task]} if packets is not None and latest_task in packets else {}
+        deliverables = ({latest_task: deliverables[latest_task]}
+                        if deliverables is not None and latest_task in deliverables else {})
     for task in tasks:
         source = transcripts.get(task["id"])
         task["transcript"] = None
@@ -167,6 +184,60 @@ def write_bundle(results: MutableMapping[str, object], out_root: Path, transcrip
     (bundle_dir / SUMMARY_NAME).write_text(public_text(render_summary(public), scope), encoding="utf-8",
                                            newline="\n")
     return bundle_dir
+
+
+def write_partial_bundle(results: dict[str, object], out_root: Path, transcripts: Mapping[str, Path],
+                         scope: PathScope, packets: Mapping[str, Mapping[str, object]],
+                         deliverables: Mapping[str, Mapping[str, Path]], evidence: Mapping[str, Mapping[str, Path]],
+                         workspaces: Mapping[str, Path], artifact_fields: dict[str, dict[str, object]]) -> Path:
+    """#233: stage one task's files, publishing result.json only after its referenced files exist."""
+    tasks = results["tasks"]
+    assert isinstance(tasks, list) and tasks
+    for task in tasks[:-1]:
+        task.update(artifact_fields[task["id"]])
+    latest = tasks[-1]
+    # build_results shares the flags list with the final run. Archive notes belong to this snapshot only.
+    latest["flags"] = list(latest["flags"])
+    out_root.mkdir(parents=True, exist_ok=True)
+    partial = out_root / f"{_bundle_name(results)}.partial"
+    with tempfile.TemporaryDirectory(prefix=".b-", dir=out_root) as temporary:
+        staged = _write_bundle(results, Path(temporary) / "stage", transcripts, scope, packets, deliverables, evidence,
+                               workspaces, latest_task=latest["id"])
+        if not artifact_fields:
+            _publish_directory(staged, partial)
+        else:
+            for category in ("transcripts", JUDGE_DIR, "evidence", "workspace"):
+                source = staged / category
+                if source.is_dir():
+                    target = partial / category
+                    target.mkdir(exist_ok=True)
+                    for path in source.iterdir():
+                        path.replace(target / path.name)
+            (staged / SUMMARY_NAME).replace(partial / SUMMARY_NAME)
+            (staged / RESULT_NAME).replace(partial / RESULT_NAME)
+    artifact_fields[latest["id"]] = {name: latest[name] for name in ("transcript", "flags")}
+    return partial
+
+
+def _publish_directory(staged: Path, target: Path) -> None:
+    if target.exists():
+        raise FileExistsError(f"received existing bundle {target}; expected a new bundle directory")
+    staged.rename(target)
+
+
+def finish_bundle(results: dict[str, object], out_root: Path, transcripts: Mapping[str, Path],
+                  scope: PathScope, packets: Mapping[str, Mapping[str, object]],
+                  deliverables: Mapping[str, Mapping[str, Path]], evidence: Mapping[str, Mapping[str, Path]],
+                  workspaces: Mapping[str, Path], partial: Path | None) -> Path:
+    """Publish the usual complete bundle before the checkpoint can be removed."""
+    if partial is None:
+        return write_bundle(results, out_root, transcripts, scope, packets, deliverables, evidence, workspaces)
+    target = out_root / _bundle_name(results)
+    with tempfile.TemporaryDirectory(prefix=".b-", dir=out_root) as temporary:
+        staged = _write_bundle(results, Path(temporary) / "stage", transcripts, scope, packets, deliverables, evidence,
+                               workspaces)
+        _publish_directory(staged, target)
+    return target
 
 
 def _linked(path: Path) -> bool:

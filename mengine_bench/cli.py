@@ -17,7 +17,7 @@ from pathlib import Path
 from mengine_bench import __version__, catalog
 from mengine_bench.analyze import render_analysis
 from mengine_bench.anchors import MIN_GAP, run_anchors
-from mengine_bench.bundle import bundle_leaks, run_scope, write_bundle
+from mengine_bench.bundle import bundle_leaks, finish_bundle, run_scope, write_partial_bundle
 from mengine_bench.bundle_judge import judge_bundle
 from mengine_bench.judge_calibrate import calibrate, parse_votes
 from mengine_bench.core import EvalTask, remove_tree, scratch_root
@@ -342,11 +342,22 @@ def _run(args: argparse.Namespace) -> int:
     evidence = JudgeEvidence()
     settings = RunSettings(model=args.model, effort=args.effort, submitter=args.submitter, price=price,
                            config=config)
-    results = run_tasks(tasks, agent, settings, work, evidence)
     transcripts = {task.id: work / task.id / "transcripts" for task in tasks}
+    partial: Path | None = None
+    artifact_fields: dict[str, dict[str, object]] = {}
+
+    def checkpoint(results: dict[str, object]) -> None:
+        nonlocal partial
+        scope = run_scope(work, local_names().allowing(args.submitter))
+        partial = write_partial_bundle(results, args.out, transcripts, scope, evidence.packets, evidence.deliverables,
+                                       evidence.evidence, evidence.workspaces, artifact_fields)
+
+    results = run_tasks(tasks, agent, settings, work, evidence, checkpoint=checkpoint)
     scope = run_scope(work, local_names().allowing(args.submitter))
-    bundle = write_bundle(results, args.out, transcripts, scope, evidence.packets, evidence.deliverables,
-                          evidence.evidence, evidence.workspaces)
+    bundle = finish_bundle(results, args.out, transcripts, scope, evidence.packets, evidence.deliverables,
+                           evidence.evidence, evidence.workspaces, partial)
+    if partial is not None:
+        remove_tree(partial)
     totals = results["totals"]
     assert isinstance(totals, dict)
     print(f"correct {totals['correct']}% solved {totals['solved']}/{totals['total']} time "

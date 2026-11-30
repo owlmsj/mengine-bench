@@ -118,6 +118,14 @@ def redo_bundle(plan: RedoPlan, agent: Agent, work: Path) -> LocalNames:
         # A vote must exist for every task or none (scoring.judge_mean): the run waits for `judge` again.
         entry["judge_cleared"], result["judge"] = result["judge"], None
     result.setdefault("redo", []).append(entry)
+    if result.get("incomplete"):
+        pending = [task_id for task_id in result["pending_tasks"] if task_id not in new_rows]
+        if pending:
+            result["pending_tasks"] = pending
+        else:
+            del result["pending_tasks"]
+            del result["incomplete"]
+            result["finished_at"] = entry["finished_at"]
     _rescore(result, plan.price)
     public = public_json(result, scope)
     assert isinstance(public, dict)
