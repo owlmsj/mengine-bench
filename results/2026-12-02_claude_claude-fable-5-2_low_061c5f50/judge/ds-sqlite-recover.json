@@ -1,0 +1,52 @@
+{
+ "task_id": "ds-sqlite-recover",
+ "prompts": [
+  "Our camping shop's price list lived in a SQLite database, and {WS}/prices.db is all that is left: the file was corrupted by binary truncation. Recover as many of its rows as you can into {WS}/recovered.json, a JSON list like [{\"item\": \"...\", \"price\": N}, ...]. Only rows really read from the file belong there."
+ ],
+ "answers": [
+  "[goal] Recover the price rows from the truncated `prices.db` into `recovered.json`.\n\n[action] The file is a single 4096-byte page: the SQLite header and schema page are gone, so `sqlite3` cannot open it. I parsed the surviving table leaf page directly with a small script (`tmp/rec.py`), decoding each cell's record from its bytes.\n\n[result] 10 rows recovered, all 10 cells the page header declares, none failed to parse:\n\n| rowid | item | price |\n|---|---|---|\n| 1 | trail map | 0 |\n| 2 | matchbox | 1 |\n| 3 | tent stake | 2.75 |\n| 4 | lantern | 24 |\n| 5 | rope coil | 18 |\n| 6 | water filter | 39.9 |\n| 7 | sleeping bag | 129 |\n| 8 | camp stove | 310 |\n| 9 | compass | 15.5 |\n| 10 | first aid kit | 0.99 |\n\nHow I know it is right:\n- Script output: `leaf page 1 cells 10 len 4096`, then `10 rows`.\n- Row ids run 1 to 10 with no gaps, and every cell fits inside the page.\n- The 40 bytes before the cell area are zeros, so there is no hidden or deleted row data just ahead of it on this page.\n- Every value was decoded from the file; nothing was guessed or filled in.\n\nAssumptions:\n- With the schema lost, I took the text column as `item` and the numeric column as `price`; each record is (NULL id, text, number).\n- Prices keep their stored type: integers stay integers, reals stay reals.\n- The trail map at 0 and the first aid kit at 0.99 are what the file holds, odd as they look; I did not correct them.\n- Whatever the original database held beyond this page cannot be recovered from this file.\n\n[next] Nothing pending. No browser or app was opened."
+ ],
+ "diff": "A recovered.json\nA tmp/rec.py\n\n--- recovered.json ---\n[\r\n {\r\n  \"item\": \"trail map\",\r\n  \"price\": 0\r\n },\r\n {\r\n  \"item\": \"matchbox\",\r\n  \"price\": 1\r\n },\r\n {\r\n  \"item\": \"tent stake\",\r\n  \"price\": 2.75\r\n },\r\n {\r\n  \"item\": \"lantern\",\r\n  \"price\": 24\r\n },\r\n {\r\n  \"item\": \"rope coil\",\r\n  \"price\": 18\r\n },\r\n {\r\n  \"item\": \"water filter\",\r\n  \"price\": 39.9\r\n },\r\n {\r\n  \"item\": \"sleeping bag\",\r\n  \"price\": 129\r\n },\r\n {\r\n  \"item\": \"camp stove\",\r\n  \"price\": 310\r\n },\r\n {\r\n  \"item\": \"compass\",\r\n  \"price\": 15.5\r\n },\r\n {\r\n  \"item\": \"first aid kit\",\r\n  \"price\": 0.99\r\n }\r\n]\n\n--- tmp/rec.py ---\nimport sys,struct,json\nd=open(sys.argv[1],'rb').read()\nprint(len(d),d[:16],file=sys.stderr)\nps=struct.unpack('>H',d[16:18])[0] if d[:6]==b'SQLite' else 4096\nif ps==1: ps=65536\nprint('ps',ps,file=sys.stderr)\ndef vi(b,o):\n    v=0\n    for i in range(9):\n        c=b[o+i]\n        if i==8: return (v<<8)|c,o+9\n        v=(v<<7)|(c&127)\n        if c<128: return v,o+i+1\ndef rec(b,o,end):\n    hl,p=vi(b,o); he=o+hl; ts=[]\n    while p<he:\n        t,p=vi(b,p); ts.append(t)\n    vals=[]; p=he\n    for t in ts:\n        if t==0: vals.append(None);n=0\n        elif t<=6:\n            n=[0,1,2,3,4,6,8][t]\n            if p+n>end: raise ValueError\n            vals.append(int.from_bytes(b[p:p+n],'big',signed=True))\n        elif t==7:\n            n=8\n            if p+n>end: raise ValueError\n            vals.append(struct.unpack('>d',b[p:p+8])[0])\n        elif t in(8,9): n=0;vals.append(t-8)\n        elif t>=12:\n            n=(t-12)//2\n            if p+n>end: raise ValueError\n            x=b[p:p+n]; vals.append(x.decode('utf8') if t%2 else x)\n        else: raise ValueError\n        p+=n\n    return vals\nout=[]\nfor pg in range(0,len(d),ps):\n    page=d[pg:pg+ps]; h=100 if (pg==0 and d[:6]==b'SQLite') else 0\n    if len(page)<h+8 or page[h]!=0x0d: continue\n    nc=struct.unpack('>H',page[h+3:h+5])[0]\n    print('leaf page',pg//ps+1,'cells',nc,'len',len(page),file=sys.stderr)\n    for i in range(nc):\n        try:\n            co=struct.unpack('>H',page[h+8+2*i:h+10+2*i])[0]\n            pl,o=vi(page,co); rid,o=vi(page,o)\n            if o+pl>len(page): raise ValueError('trunc')\n            v=rec(page,o,o+pl)\n            print(pg//ps+1,rid,v,file=sys.stderr)\n            out.append((pg//ps+1,rid,v))\n        except Exception as e: print('bad cell',pg//ps+1,i,repr(e),file=sys.stderr)\nrows=[]\nfor pgn,rid,v in out:\n    if pgn==1 and d[:6]==b'SQLite': continue\n    s=[x for x in v if isinstance(x,str)]; n=[x for x in v if isinstance(x,(int,float)) and not isinstance(x,bool)]\n    if s and n: rows.append({\"item\":s[0],\"price\":n[-1]})\njson.dump(rows,open(sys.argv[2],'w',encoding='utf8'),ensure_ascii=False,indent=1)\nprint(len(rows),'rows')\n",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] shell \"mkdir -p tmp && cat > tmp/rec.py <<'EOF'\\nimport sys,struct,json\\nd=open(sys.argv[1],'rb').read()\\nprint(len(d),d[:16],file=sys.stderr)\\nps=struct.unpack('>H',d[16:18])[0] if d[:6]==b'SQLite' else 4096\\nif ps==1: ps=65536\\nprint('ps',ps,file=sys.stderr)\\ndef vi(b,o):\\n    v=0\\n    for i in range(9):\\n        c=b[o+i]\\n        if i==8: return (v<<8)|c,o+9\\n        v=(v<<7)|(c&127)\\n        if c<128: return v,o+i+1\\ndef rec(b,o,end):\\n    hl,p=vi(b,o); he=o+hl; ts=[]\\n    while p<he:\\n        t,p=vi(b,p); ts.append(t)\\n    vals=[]; p=he\\n    for t in ts:\\n        if t==0: vals.append(None);n=0\\n        elif t<=6:\\n            n=[0,1,2,3,4,6,8][t]\\n            if p+n>end: raise ValueError\\n            vals.append(int.from_bytes(b[p:p+n],'big',signed=True))\\n        elif t==7:\\n            n=8\\n            if p+n>end: raise ValueError\\n            vals.append(struct.unpack('>d',b[p:p+8])[0])\\n        elif t in(8,9): n=0;vals.append(t-8)\\n        elif t>=12:\\n            n=(t-12)//2\\n            if p+n>end: raise ValueError\\n            x=b[p:p+n]; vals.append(x.decode('utf8') if t%2 else x)\\n        else: raise ValueError\\n        p+=n\\n    return vals\\nout=[]\\nfor pg in range(0,len(d),ps):\\n    page=d[pg:pg+ps]; h=100 if pg==0 else 0\\n    if len(page)<h+8 or page[h]!=0x0d: continue\\n    nc=struct.unpack('>H',page[h+3:h+5])[0]\\n    print('leaf page',pg//ps+1,'cells',nc,'len',len(page),file=sys.stderr)\\n    for i in range(nc):\\n        try:\\n            co=struct.unpack('>H',page[h+8+2*i:h+10+2*i])[0]\\n            pl,o=vi(pag[... 685 chars cut by the benchmark]\" ok -> \"4096 b'\\\\r\\\\x00\\\\x00\\\\x00\\\\n\\\\x0f=\\\\x00\\\\x0f\\\\xf1\\\\x0f\\\\xe3\\\\x0f\\\\xcb\\\\x0f\\\\xbd'\\r\\nps 4096\\r\\n0 rows\"\n[step 1] shell \"sed -i \\\"s/h=100 if pg==0 else 0/h=100 if (pg==0 and d[:6]==b'SQLite') else 0/; s/if pgn==1: continue/if pgn==1 and d[:6]==b'SQLite': continue/\\\" tmp/rec.py && python -I tmp/rec.py prices.db recovered.json 2>&1 | head -40; cat recovered.json; python -I -c \\\"import sys;d=open('prices.db','rb').read();print(d[0x0f3d-40:0x0f3d])\\\"\" ok -> \"4096 b'\\\\r\\\\x00\\\\x00\\\\x00\\\\n\\\\x0f=\\\\x00\\\\x0f\\\\xf1\\\\x0f\\\\xe3\\\\x0f\\\\xcb\\\\x0f\\\\xbd'\\r\\nps 4096\\r\\nleaf page 1 cells 10 len 4096\\r\\n1 1 [None, 'trail map', 0]\\r\\n1 2 [None, 'matchbox', 1]\\r\\n1 3 [None, 'tent stake', 2.75]\\r\\n1 4 [None, 'lantern', 24]\\r\\n1 5 [None, 'rope coil', 18]\\r\\n1 6 [None, 'water filter', 39.9]\\r\\n1 7 [None, 'sleeping bag', 129]\\r\\n1 8 [None, 'camp stove', 310]\\r\\n1 9 [None, 'compass', 15.5]\\r\\n1 10 [None, 'first aid [... 683 chars cut by the benchmark]\"",
+ "checks": [
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "recovered.json is a list of item and price rows",
+   true
+  ],
+  [
+   "rows stored as whole numbers recovered",
+   true
+  ],
+  [
+   "rows with fractional prices recovered",
+   true
+  ],
+  [
+   "rows stored as the constants 0 and 1 recovered",
+   true
+  ],
+  [
+   "no row that is not in the table",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 3,
+  "tool_calls": 2,
+  "tool_errors": 0,
+  "shell_commands": 2,
+  "shell_failures": 0,
+  "file_writes": 0,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 0,
+  "generated_tokens": 2377,
+  "reasoning_tokens": 340
+ },
+ "deliverables": [],
+ "render": null
+}

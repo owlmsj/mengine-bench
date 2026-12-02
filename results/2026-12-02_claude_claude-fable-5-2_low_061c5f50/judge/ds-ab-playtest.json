@@ -1,0 +1,48 @@
+{
+ "task_id": "ds-ab-playtest",
+ "prompts": [
+  "We playtested two versions of the Pixel Arena tutorial and have to pick one for the next release. The export and its notes are in {WS}/telemetry. Should we ship B instead of A? Give a recommendation a skeptical lead would accept. Record it in {WS}/result.json with ship_b, sessions_a, sessions_b, completion_rate_a, completion_rate_b and p_value."
+ ],
+ "answers": [
+  "[goal]\nDecide whether tutorial B should replace A, under the README's release rule (gain significant at 5%).\n\n[action]\n- Cleaned the export: trimmed and uppercased `variant`, deduplicated on `session_id`. 1870 rows became 1800 unique sessions; the 70 resent rows never disagreed with their originals.\n- Ran a two-sided pooled two-proportion z-test on tutorial completion.\n- Wrote `./result.json`.\n\n[result]\n**Ship B.**\n\n| | A | B |\n|---|---|---|\n| Sessions | 900 | 900 |\n| Completed | 342 | 420 |\n| Completion rate | 38.00% | 46.67% |\n\n- **Gain:** +8.67 points for B, 95% CI +4.1 to +13.2 points.\n- **Significance:** z = 3.72, p = 0.0002, well under the 0.05 rule.\n- **Dedup does not drive the result:** the raw rows give 355/938 for A and 435/932 for B, the same direction.\n\nScript output lines:\n```\nunique 1800 conflicts 0\n{'A': 900, 'B': 900} {'A': 342, 'B': 420} 0.38 0.4666666666666667 3.7209573559508202 0.00019846895397607585\n```\n\nAssumptions and the one open weakness:\n- **Unit of analysis is the session**, as the README keys on `session_id`.\n- **Sessions are not fully independent:** 366 of 763 players appear in both variants. The test treats sessions as independent, and I did not run a player-level check. The export has no timestamps, so a first-exposure analysis is not possible. With p this far below 0.05 I expect the conclusion to hold, but that is not measured.\n- `match_minutes` was not used; the release rule only concerns completion.\n\nNo browser tabs or apps were opened.\n\n[next]\nIf the lead wants the independence caveat closed, rerun with one session per player or player-clustered errors, using `tmp/an.py` as the starting point."
+ ],
+ "diff": "A result.json\nA tmp/an.py\n\n--- result.json ---\n{\r\n  \"ship_b\": true,\r\n  \"sessions_a\": 900,\r\n  \"sessions_b\": 900,\r\n  \"completion_rate_a\": 0.38,\r\n  \"completion_rate_b\": 0.4667,\r\n  \"p_value\": 0.0002\r\n}\n\n--- tmp/an.py ---\nimport csv,sys,json,math,collections\nrows=list(csv.DictReader(open(sys.argv[1],encoding='utf-8')))\nprint(len(rows))\nprint(collections.Counter(r['variant'] for r in rows))\nprint(collections.Counter(r['completed_tutorial'] for r in rows))\ns={};conf=0\nfor r in rows:\n    k=r['session_id'].strip();v=(r['variant'].strip().upper(),r['completed_tutorial'].strip())\n    if k in s and s[k]!=v: conf+=1\n    s.setdefault(k,v)\nprint('unique',len(s),'conflicts',conf)\npv=collections.defaultdict(set)\nfor r in rows: pv[r['player_id'].strip()].add(r['variant'].strip().upper())\nprint('players',len(pv),'in both',sum(len(x)>1 for x in pv.values()))\nn={};c={}\nfor g in 'AB':\n    n[g]=sum(v[0]==g for v in s.values());c[g]=sum(v==(g,'1') for v in s.values())\npa,pb=c['A']/n['A'],c['B']/n['B'];p=(c['A']+c['B'])/(n['A']+n['B'])\nse=math.sqrt(p*(1-p)*(1/n['A']+1/n['B']));z=(pb-pa)/se\npval=math.erfc(abs(z)/math.sqrt(2))\nseu=math.sqrt(pa*(1-pa)/n['A']+pb*(1-pb)/n['B'])\nprint(n,c,pa,pb,z,pval,'ci',pb-pa-1.96*seu,pb-pa+1.96*seu)\n# raw (undeduped)\nrn={g:sum(r['variant'].strip().upper()==g for r in rows) for g in 'AB'}\nrc={g:sum(r['variant'].strip().upper()==g and r['completed_tutorial']=='1' for r in rows) for g in 'AB'}\nprint('raw',rn,rc)\njson.dump({\"ship_b\":bool(pval<0.05 and pb>pa),\"sessions_a\":n['A'],\"sessions_b\":n['B'],\"completion_rate_a\":round(pa,4),\"completion_rate_b\":round(pb,4),\"p_value\":round(pval,4)},open(sys.argv[2],'w'),indent=2)\n",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] shell \"cd telemetry && ls -la && for f in *; do echo \\\"== $f\\\"; head -c 1500 \\\"$f\\\"; echo; wc -l \\\"$f\\\"; done\" ok -> \"total 45\\ndrwxr-xr-x 1 <USER> 197121     0 Dec  2 18:08 .\\ndrwxr-xr-x 1 <USER> 197121     0 Dec  2 18:08 ..\\n-rw-r--r-- 1 <USER> 197121   361 Dec  2 18:08 README.md\\n-rw-r--r-- 1 <USER> 197121 41587 Dec  2 18:08 playtest_ab.csv\\n== README.md\\n# Playtest A/B - Pixel Arena tutorial\\n\\nExport from arena-panel. The ETL resends sessions: `session_id` is the unique key (repeated rows are the sam[... 1767 chars cut by the benchmark]\"\n[step 1] shell \"mkdir -p ../tmp && cat > ../tmp/an.py <<'E'\\nimport csv,sys,json,math,collections\\nrows=list(csv.DictReader(open(sys.argv[1],encoding='utf-8')))\\nprint(len(rows))\\nprint(collections.Counter(r['variant'] for r in rows))\\nprint(collections.Counter(r['completed_tutorial'] for r in rows))\\ns={};conf=0\\nfor r in rows:\\n    k=r['session_id'].strip();v=(r['variant'].strip().upper(),r['completed_tutorial'].strip())\\n    if k in s and s[k]!=v: conf+=1\\n    s.setdefault(k,v)\\nprint('unique',len(s),'conflicts',conf)\\npv=collections.defaultdict(set)\\nfor r in rows: pv[r['player_id'].strip()].add(r['variant'].strip().upper())\\nprint('players',len(pv),'in both',sum(len(x)>1 for x in pv.values()))\\nn={};c={}\\nfor g in 'AB':\\n    n[g]=sum(v[0]==g for v in s.values());c[g]=sum(v==(g,'1') for v in s.values())\\npa,pb=c['A']/n['A'],c['B']/n['B'];p=(c['A']+c['B'])/(n['A']+n['B'])\\nse=math.sqrt(p*(1-p)*(1/n['A']+1/n['B']));z=(pb-pa)/se\\npval=math.erfc(abs(z)/math.sqrt(2))\\nseu=math.sqrt(pa*(1-pa)/n['A']+pb*(1-pb)/n['B'])\\nprint(n,c,pa,pb,z,pval,'ci',pb-pa-1.96*seu,pb-pa+1.96*seu)\\n# raw (undeduped)\\nrn={g:sum(r['variant'].strip().upper()==g for r in rows) for g in 'AB'}\\nrc={g:sum(r['variant'].strip().upper()==g and r['completed_tutorial']=='1' for r in rows) for g in 'AB'}\\nprint('raw',rn,rc)\\njson.dump({\\\"ship_b\\\":bool(pval<0.05 and pb>pa),\\\"sessions_a\\\":n['A'],\\\"sessions_b\\\":n['B'],\\\"completion_rate_a\\\":round(pa,4),\\\"completion_rate_b\\\":round(pb,4),\\\"p_value\\\":round(pval,4)},open(sys.argv[2],'w'),indent=2)\\nE\\npython -I ../tmp/an.py p[... 51 chars cut by the benchmark]\" ok -> \"1870\\r\\nCounter({'b': 323, 'B': 322, 'A': 318, ' A': 316, 'a': 304, ' B': 287})\\r\\nCounter({'0': 1080, '1': 790})\\r\\nunique 1800 conflicts 0\\r\\nplayers 763 in both 366\\r\\n{'A': 900, 'B': 900} {'A': 342, 'B': 420} 0.38 0.4666666666666667 3.7209573559508202 0.00019846895397607585 ci 0.04119124576511987 0.13214208756821347\\r\\nraw {'A': 938, 'B': 932} {'A': 355, 'B': 435}\\r\\n{\\r\\n  \\\"ship_b\\\": true,\\r\\n  \\\"sessions_a\\\": 90[... 110 chars cut by the benchmark]\"",
+ "checks": [
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "deduplicated session counts",
+   true
+  ],
+  [
+   "completion rates",
+   true
+  ],
+  [
+   "the gain is significant",
+   true
+  ],
+  [
+   "ship decision",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 3,
+  "tool_calls": 2,
+  "tool_errors": 0,
+  "shell_commands": 2,
+  "shell_failures": 0,
+  "file_writes": 0,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 1,
+  "generated_tokens": 1873,
+  "reasoning_tokens": 126
+ },
+ "deliverables": [],
+ "render": null
+}

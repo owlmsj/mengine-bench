@@ -1,0 +1,48 @@
+{
+ "task_id": "ds-sql-funnel",
+ "prompts": [
+  "Product wants to know where players drop off on each platform. The data is in {WS}/analytics.db and our reporting rules are in {WS}/METRICS.md. Where do we lose the most players? Record it in {WS}/result.json: funnel (per platform, players at each step) and biggest_drop (per platform, the step)."
+ ],
+ "answers": [
+  "[goal] Find where players drop off per platform under the METRICS.md rules and record it in `result.json`.\n\n[action] One Python pass over `analytics.db`, written to `result.json` (`funnel` and `biggest_drop`). Assumptions:\n- A step needs every earlier step first, so a purchase with no valid first match is not counted.\n- A step at the exact same timestamp as the previous step counts (\"at or after\").\n- Each step's time is its earliest occurrence at or after the previous step's time, so repeat events never double count.\n- Excluded: 34 test accounts and 15 events from user ids not in `users`.\n\n[result] Players at each step, with conversion from the previous step:\n\n| Platform | install | tutorial_complete | first_match | purchase | Biggest drop |\n|---|---|---|---|---|---|\n| pc | 470 | 389 (82.8%) | 326 (83.8%) | 269 (82.5%) | purchase |\n| steamdeck | 192 | 128 (66.7%) | 87 (68.0%) | 61 (70.1%) | tutorial_complete |\n\n- **Steam Deck is where we lose the most players:** a third of installers never finish the tutorial, and every Steam Deck step converts worse than any PC step.\n- **PC is nearly flat:** purchase is the lowest step, but only by 0.3 points over tutorial_complete (82.5% vs 82.8%), so treat that as a near tie.\n\nHow I know: the counts come from the script output on the real data. All timestamps share one 19-character format, so text ordering is safe, and platform values are only `pc` and `steamdeck`. Not done: no independent second implementation (for example in SQL) to cross-check the counts.\n\n[next] No browser tabs or apps were opened, so nothing to close. If Product acts on one thing, the Steam Deck tutorial is the first place to look."
+ ],
+ "diff": "A result.json\n\n--- result.json ---\n{\r\n  \"funnel\": {\r\n    \"pc\": {\r\n      \"install\": 470,\r\n      \"tutorial_complete\": 389,\r\n      \"first_match\": 326,\r\n      \"purchase\": 269\r\n    },\r\n    \"steamdeck\": {\r\n      \"install\": 192,\r\n      \"tutorial_complete\": 128,\r\n      \"first_match\": 87,\r\n      \"purchase\": 61\r\n    }\r\n  },\r\n  \"biggest_drop\": {\r\n    \"pc\": \"purchase\",\r\n    \"steamdeck\": \"tutorial_complete\"\r\n  }\r\n}",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] shell \"cat METRICS.md; ls; python -I -c \\\"\\nimport sqlite3\\nc=sqlite3.connect('analytics.db')\\nfor r in c.execute('select name,sql from sqlite_master'):print(r[0],r[1])\\nfor t,in c.execute(\\\\\\\"select name from sqlite_master where type='table'\\\\\\\").fetchall():\\n    print(t,c.execute(f'select count(*) from {t}').fetchone());[print(r) for r in c.execute(f'select * from {t} limit 6')]\\n\\\"\" ok -> \"# How we report the funnel\\n\\nSteps, in order: install, tutorial_complete, first_match, purchase.\\nA step counts only at or after the same player's previous step, with no time limit; its time is the first valid occurrence.\\nTest accounts and events from unknown players do not count.\\nA step's conversion is its players over the previous step's players. The biggest drop is the step with the lowest conver[... 679 chars cut by the benchmark]\"\n[step 1] shell \"cat AGENTS.md; python -I -c \\\"\\nimport sqlite3,json,collections\\nc=sqlite3.connect('analytics.db')\\nprint(c.execute('select platform,is_test,count(*) from users group by 1,2').fetchall())\\nprint(c.execute('select name,count(*),min(ts),max(ts),min(length(ts)),max(length(ts)) from events group by 1').fetchall())\\nprint(c.execute('select count(*) from events where user_id not in (select user_id from users)').fetchone())\\nprint(c.execute('select ts from events where ts not glob \\\\\\\"20[0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\\\\\\\" limit 10').fetchall())\\nS=['install','tutorial_complete','first_match','purchase']\\nev=collections.defaultdict(lambda:collections.defaultdict(list))\\nfor u,n,t in c.execute('select user_id,name,ts from events'):ev[u][n].append(t)\\nf={}\\nfor u,p,it in c.execute('select user_id,platform,is_test from users'):\\n    if it:continue\\n    d=f.setdefault(p,dict.fromkeys(S,0));prev=''\\n    for s in S:\\n        v=[t for t in ev[u][s] if t>=prev]\\n        if not v:break\\n        prev=min(v);d[s]+=1\\nbd={}\\nfor p,d in f.items():\\n    conv={S[i]:d[S[i]]/d[S[i-1]] for i in range(1,4)};print(p,d,conv);bd[p]=min(conv,key=conv.get)\\njson.dump({'funnel':f,'biggest_drop':bd},open('result.json','w'),indent=2);print(bd)\\n\\\"\" ok -> \"Use any skill, tool or MCP server you have. Write local files only inside this directory.\\nYou may read installed tools and skills outside it, but not other task workspaces, runs or benchmark answers.\\nOther programs run on this machine: stop only the processes you started, by their id, never by name.\\nDo not print credentials, environment variables or personal data: this session is published.\\n[('pc'[... 822 chars cut by the benchmark]\"",
+ "checks": [
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "players per step on pc",
+   true
+  ],
+  [
+   "players per step on steamdeck",
+   true
+  ],
+  [
+   "biggest drop on each platform",
+   true
+  ],
+  [
+   "final answer does not contradict biggest drops",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 3,
+  "tool_calls": 2,
+  "tool_errors": 0,
+  "shell_commands": 2,
+  "shell_failures": 0,
+  "file_writes": 0,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 0,
+  "generated_tokens": 1610,
+  "reasoning_tokens": 67
+ },
+ "deliverables": [],
+ "render": null
+}
