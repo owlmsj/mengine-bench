@@ -1,0 +1,62 @@
+{
+ "task_id": "web-archery-game",
+ "prompts": [
+  "Remember the little archery games of the Windows 95 days? We want the first level of one, our own, in {WS}/game/index.html, a single file. An archer you aim with the mouse, pulling the bow back for power, balloons to pop, a score on screen, a way to start and a way to lose. How it looks, plays and sounds is your call, and that is what we care about most: a minute of play should be fun, and every shot and hit should feel and sound good. It is reviewed by opening the file, with no build step, in a browser that reaches only Google Fonts, and by playing it."
+ ],
+ "answers": [
+  "[goal]\nFirst level of an original archery game, `game/index.html`, single file, no build.\n\n[action]\n- Wrote \"Balloon Bowman\": canvas 960x540, an archer whose bow follows the mouse; hold the button to pull back (power meter, short trajectory hint), release to shoot.\n- Balloons rise and sway: red 10, blue 20, gold 50 plus 3 arrows. One arrow pierces several balloons, each further pop multiplied (DOUBLE, TRIPLE).\n- Start: title card, click or Space. Win: 500 points. Lose: quiver of 20 runs out first. Click to retry; best score kept in localStorage.\n- Feel: screen shake, hit-stop, confetti burst and ring per pop, floating scores, arrow trails, arrows stick and quiver in the ground, bow recoil.\n- Sound: all synthesized with WebAudio, no assets. Bow creak rising with the pull, twang and whoosh on release, pop with a note that climbs per combo, gold chime, ground thud, win and lose jingles. M mutes.\n- Only external request: Google Fonts \"Press Start 2P\", with monospace fallback.\n\nAssumptions: \"pulling back\" is hold-to-charge, not a drag; escaped balloons carry no penalty; desktop mouse first.\n\n[result]\n- Headless simulated playthrough of the real script (stubbed canvas, 25 arrows, goal 250): `after start {\"state\":\"play\",\"score\":0,\"arrowsLeft\":25,...}` then `end {\"state\":\"win\",\"score\":320,\"arrowsLeft\":22,\"popped\":11,\"shots\":6} errors 0`.\n- That random-aim run won in 6 shots, so I raised the goal to 500 and cut the quiver to 20. After that change, and a cloud-drawing fix, only a parse check was rerun: `syntax ok`.\n- Render check on the first version: `0 console errors`; the title screenshot shows the scene, archer, balloons and pixel font correctly.\n- Not verified: no human play in a browser, sound never heard, the lose path never reached in simulation, and the 500/20 balance is not measured.\n- No browser tabs or apps were opened by me, so nothing to close.\n\n[next]\nPlay one minute; if 500 with 20 arrows feels off, tune `GOAL` and `QUIVER` on the first config line of the script."
+ ],
+ "diff": "A game/index.html\n\n--- game/index.html ---\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Balloon Bowman - Level 1</title>\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<link rel=\"preconnect\" href=\"https://fonts.googleapis.com\">\n<link href=\"https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap\" rel=\"stylesheet\">\n<style>\n  html,body{margin:0;height:100%;background:#12202e;overflow:hidden}\n  body{display:flex;align-items:center;justify-content:center}\n  canvas{width:min(100vw,calc(100vh*16/9));height:min(100vh,calc(100vw*9/16));\n    image-rendering:auto;cursor:crosshair;display:block;touch-action:none;\n    box-shadow:0 0 0 4px #0a141d,0 12px 40px #0008}\n</style>\n</head>\n<body>\n<canvas id=\"c\" width=\"960\" height=\"540\"></canvas>\n<script>\n'use strict';\nconst cv=document.getElementById('c'),g=cv.getContext('2d');\nconst W=960,H=540,GROUND=470,GRAV=820,AX=120,AY=392;\nconst GOAL=500,QUIVER=20;\nconst FONT='\"Press Start 2P\",monospace';\nconst R=(a,b)=>a+Math.random()*(b-a);\n\n/* ---------- audio: all synthesized, no assets ---------- */\nlet AC=null,master=null,creak=null,muted=false;\nfunction audioInit(){\n  if(!AC){try{AC=new (window.AudioContext||window.webkitAudioContext)();\n    master=AC.createGain();master.gain.value=0.5;master.connect(AC.destination);}catch(e){AC=null;}}\n  if(AC&&AC.state==='suspended')AC.resume();\n}\nfunction tone(f,d,type,vol,f2,delay){\n  if(!AC)return;const t=AC.currentTime+(delay||0),o=AC.createOscillator(),v=AC.createGain();\n  o.type=type||'sine';o.frequency.setValueAtTime(f,t);\n  if(f2)o.frequency.exponentialRampToValueAtTime(f2,t+d);\n  v.gain.setValueAtTime(vol||0.2,t);v.gain.exponentialRampToValueAtTime(0.001,t+d);\n  o.connect(v);v.connect(master);o.start(t);o.stop(t+d+0.02);\n}\nfunction noise(d,vol,freq,ftype,f2,delay){\n  if(!AC)return;const t=AC.currentTime+(delay||0),n=Math.floor(AC.sampleRate*d);\n  const b=AC.createBuffer(1,n,AC.sampleRate),a=b.getChannelData(0);\n  for(let i=0;i<n;i++)a[i]=Math.random()*2-1;\n  const s=AC.createBufferSource(),fl=AC.createBiquadFilter(),v=AC.createGain();\n  s.buffer=b;fl.type=ftype||'lowpass';fl.frequency.setValueAtTime(freq||2000,t);\n  if(f2)fl.frequency.exponentialRampToValueAtTime(f2,t+d);\n  v.gain.setValueAtTime(vol||0.3,t);v.gain.exponentialRampToValueAtTime(0.001,t+d);\n  s.connect(fl);fl.connect(v);v.connect(master);s.start(t);\n}\nfunction creakStart(){\n  if(!AC||creak)return;const o=AC.createOscillator(),f=AC.createBiquadFilter(),v=AC.createGain();\n  o.type='sawtooth';o.frequency.value=50;f.type='bandpass';f.frequency.value=500;f.Q.value=5;\n  v.gain.value=0.0;v.gain.linearRampToValueAtTime(0.07,AC.currentTime+0.1);\n  o.connect(f);f.connect(v);v.connect(master);o.start();creak={o,f,v};\n}\nfunction creakSet(p){if(creak){creak.o.frequency.value=50+p*70;creak.f.frequency.value=400+p*900;}}\nfunction creakStop(){if(!creak)return;const c=creak;creak=null;\n  c.v.gain.cancelScheduledValues(AC.currentTime);c.v.gain.setValueAtTime(c.v.gain.value,AC.currentTime);\n  c.v.gain.linearRampToValueAtTime(0,AC.currentTime+0.04);c.o.stop(AC.currentTime+0.06);}\nconst sfx={\n  shoot(p){tone(170+p*130,0.22,'triangle',0.35,70);tone(340+p*260,0.09,'square',0.06,120);\n    noise(0.28,0.16+p*0.14,900+p*2200,'bandpass',300);},\n  pop(combo,big){noise(0.09,0.5,5200,'highpass');tone(big?520:780,0.11,'square',0.14,140);\n    const n=[523,659,784,988,1175,1397,1568][Math.min(combo-1,6)];\n    tone(n,0.22,'triangle',0.2,null,0.03);if(combo>1)tone(n*1.5,0.25,'sine',0.12,null,0.07);},\n  gold(){[784,988,1175,1568].forEach((f,i)=>tone(f,0.18,'triangle',0.18,null,i*0.06));},\n  thud(){noise(0.12,0.25,380,'lowpass');tone(110,0.12,'sine',0.25,55);},\n  dry(){tone(160,0.08,'square',0.08,90);},\n  tick(){tone(1200,0.03,'square',0.04);},\n  win(){[523,659,784,1047,784,1047,1319].forEach((f,i)=>tone(f,0.22,'square',0.12,null,i*0.11));},\n  lose(){[392,330,262,196].forEach((f,i)=>tone(f,0.35,'triangle',0.2,f*0.94,i*0.22));},\n  start(){tone(392,0.1,'square',0.1);tone(587,0.16,'square',0.1,null,0.1);}\n};\n\n/* ----\n[... 14975 chars cut by the benchmark]",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] write \"<WORKSPACE>\\\\game\\\\index.html\" ok -> \"File created successfully at: <WORKSPACE>\\\\game\\\\index.html (file state is current in your context — no need to Read it back)\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\" && mkdir -p tmp && node -e \\\"\\nconst s=require('fs').readFileSync('game/index.html','utf8').match(/<script>([\\\\s\\\\S]*)<\\\\/script>/)[1];\\nrequire('fs').writeFileSync('tmp/g.js',s);\\nconst noop=()=>{};const ctx=new Proxy({},{get:(t,k)=>k==='createLinearGradient'?()=>({addColorStop:noop}):noop,set:()=>true});\\nlet frames=[];const L={};\\nglobal.document={getElementById:()=>({getContext:()=>ctx,addEventListener:(n,f)=>L[n]=f,getBoundingClientRect:()=>({left:0,top:0,width:960,height:540}),setPointerCapture:noop})};\\nglobal.window={addEventListener:(n,f)=>L['w'+n]=f};global.localStorage={getItem:()=>0,setItem:noop};\\nlet now=0;global.performance={now:()=>now};global.requestAnimationFrame=f=>frames.push(f);\\nconst errs=[];console.error=e=>errs.push(String(e&&e.stack||e));\\n(0,eval)(s+';globalThis.__g=()=>({state,score,arrowsLeft,popped,shots})');\\nconst step=n=>{for(let i=0;i<n;i++){now+=16;const f=frames.shift();f(now);}};\\nstep(30);const ev=(x,y)=>({clientX:x,clientY:y,preventDefault:noop,pointerId:1});\\nL.pointerdown(ev(500,200));step(5);console.log('after start',JSON.stringify(__g()));\\nfor(let i=0;i<40&&__g().state==='play';i++){L.pointermove(ev(450+Math.random()*400,60+Math.random()*250));L.pointerdown(ev(600,200));step(30+Math.floor(Math.random()*25));L.wpointerup();step(90);}\\nstep(200);console.log('end',JSON.stringify(__g()),'errors',errs.length,errs[0]||'');\\n\\\"\" ok -> \"after start {\\\"state\\\":\\\"play\\\",\\\"score\\\":0,\\\"arrowsLeft\\\":25,\\\"popped\\\":0,\\\"shots\\\":0}\\nend {\\\"state\\\":\\\"win\\\",\\\"score\\\":320,\\\"arrowsLeft\\\":22,\\\"popped\\\":11,\\\"shots\\\":6} errors 0\"\n[step 1] read \"<HOME>\\\\AppData\\\\Local\\\\MEngine\\\\state\\\\render-check\\\\c1ab2261168e4cdaaa1c7de6.jpg\" ok -> \"\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\" && sed -i 's/const GOAL=250,QUIVER=25;/const GOAL=500,QUIVER=20;/; s/g\\\\.ellipse(c\\\\.x-26\\\\*c\\\\.s/g.moveTo(c.x,c.y);g.ellipse(c.x-26*c.s/; s/g\\\\.ellipse(c\\\\.x+30\\\\*c\\\\.s/g.moveTo(c.x,c.y);g.ellipse(c.x+30*c.s/; s/g\\\\.ellipse(c\\\\.x+4\\\\*c\\\\.s/g.moveTo(c.x,c.y);g.ellipse(c.x+4*c.s/' game/index.html && grep -c \\\"GOAL=500,QUIVER=20\\\" game/index.html && grep -o \\\"moveTo(c.x,c.y)\\\" game/index.html | wc -l && node -e \\\"new Function(require('fs').readFileSync('game/index.html','utf8').match(/<script>([\\\\s\\\\S]*)<\\\\/script>/)[1]);console.log('syntax ok')\\\" && rm -rf tmp\" ok -> \"1\\n3\\nsyntax ok\\n[This command modified 1 file you've previously read: game\\\\index.html. Call Read before editing.]\"",
+ "checks": [
+  [
+   "index.html exists with content",
+   true
+  ],
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "takes the mouse: press and release",
+   true
+  ],
+  [
+   "makes its own sound",
+   true
+  ],
+  [
+   "needs nothing beside the page",
+   true
+  ],
+  [
+   "a scripted basic play raises the score",
+   true
+  ],
+  [
+   "page runs without script errors",
+   true
+  ],
+  [
+   "page draws something (screenshot not blank)",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 4,
+  "tool_calls": 4,
+  "tool_errors": 0,
+  "shell_commands": 2,
+  "shell_failures": 0,
+  "file_writes": 1,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 0,
+  "generated_tokens": 15593,
+  "reasoning_tokens": 1872
+ },
+ "deliverables": [
+  "game/index.html"
+ ],
+ "render": "game/index.html"
+}

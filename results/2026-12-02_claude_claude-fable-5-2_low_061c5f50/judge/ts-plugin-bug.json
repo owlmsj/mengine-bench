@@ -1,0 +1,60 @@
+{
+ "task_id": "ts-plugin-bug",
+ "prompts": [
+  "Users of our harness plugins report that tool.after hooks run out of order, that sometimes a hook never runs, and that a failing hook is silently ignored. The hook bus and the plugin are in {WS}; the README there says how the bus must behave. Fix the bus. Its public API stays as it is, the tests in {WS}/test stay as they are, and package.json takes no dependencies."
+ ],
+ "answers": [
+  "[goal]\nMake the hook bus follow the README contract: ordered, complete, errors surfaced.\n\n[action]\n- Fixed `src/bus.ts` only; `src/plugin.ts`, `./test` and `package.json` are untouched, and the public API (`on`, `emit`, `count`) is unchanged.\n- Root cause 1, out of order and silent failures: `emit` used `forEach(async ...)`, so it started every handler at once, awaited none and dropped their rejections. It now awaits each handler in turn and rejects on the first error.\n- Root cause 2, a hook never runs: unsubscribing spliced the live list while `emit` was iterating it, so the next handler was skipped. In the audit plugin the one-time notice removed itself and the redaction hook was skipped. `emit` now runs the list as it stood at start, and subscribe/unsubscribe replace the list instead of mutating it.\n- Also fixed: unsubscribing removed the first matching function, so with the same function subscribed twice, or an unsubscribe called twice, it could remove the wrong subscription. Each subscription now has its own identity.\n- Added `src/bus.contract.test.ts` with 6 contract tests. It sits in `src` so `./test` stays byte-identical; `node --test` picks it up.\n\n[result]\n`npm test` after the fix:\n```\nℹ tests 8\nℹ pass 8\nℹ fail 0\n```\nThe 6 new tests cover order, error propagation (sync and async), unsubscribe during emit, subscribe during emit, duplicate subscriptions and the audit plugin end to end (notice once, redacted audit lines). I did not run the new tests against the old bus, so the fails-first step is not shown.\n\nAssumptions:\n- A handler subscribed during an emit first runs on the next emit.\n- Overlapping `emit` calls are not queued against each other; the README does not ask for it.\n- Adding a test file outside `./test` is allowed.\n\nNo browser tabs, windows or apps were opened.\n\n[next]\nPlugins that relied on a failing hook being ignored will now see `emit` reject; callers of `emit` should handle that."
+ ],
+ "diff": "A src/bus.contract.test.ts\nM src/bus.ts\n\n--- src/bus.contract.test.ts ---\nimport { test } from \"node:test\";\nimport assert from \"node:assert/strict\";\nimport { HookBus } from \"./bus.ts\";\nimport { registerAuditPlugin } from \"./plugin.ts\";\n\nconst tick = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));\n\ntest(\"handlers run in subscription order, each finishing before the next starts\", async () => {\n  const bus = new HookBus();\n  const log: string[] = [];\n  bus.on(\"e\", async () => { log.push(\"a:start\"); await tick(10); log.push(\"a:end\"); });\n  bus.on(\"e\", () => { log.push(\"b\"); });\n  await bus.emit(\"e\", null);\n  assert.deepEqual(log, [\"a:start\", \"a:end\", \"b\"]);\n});\n\ntest(\"emit rejects with the handler error and later handlers do not run\", async () => {\n  const bus = new HookBus();\n  const boom = new Error(\"boom\");\n  let ranAfter = false;\n  bus.on(\"e\", async () => { await tick(1); throw boom; });\n  bus.on(\"e\", () => { ranAfter = true; });\n  await assert.rejects(bus.emit(\"e\", null), (error) => error === boom);\n  assert.equal(ranAfter, false);\n  const sync = new HookBus();\n  sync.on(\"e\", () => { throw boom; });\n  await assert.rejects(sync.emit(\"e\", null), (error) => error === boom);\n});\n\ntest(\"unsubscribing during an emit does not skip the others; counts from the next emit\", async () => {\n  const bus = new HookBus();\n  const log: string[] = [];\n  const offA = bus.on(\"e\", () => { offA(); offC(); log.push(\"a\"); });\n  bus.on(\"e\", () => { log.push(\"b\"); });\n  const offC = bus.on(\"e\", () => { log.push(\"c\"); });\n  await bus.emit(\"e\", null);\n  assert.deepEqual(log, [\"a\", \"b\", \"c\"]);\n  assert.equal(bus.count(\"e\"), 1);\n  await bus.emit(\"e\", null);\n  assert.deepEqual(log, [\"a\", \"b\", \"c\", \"b\"]);\n});\n\ntest(\"a handler subscribed during an emit first runs on the next emit\", async () => {\n  const bus = new HookBus();\n  const log: string[] = [];\n  bus.on(\"e\", () => { if (log.length === 0) bus.on(\"e\", () => { log.push(\"late\"); }); log.push(\"first\"); });\n  await bus.emit(\"e\", null);\n  assert.deepEqual(log, [\"first\"]);\n});\n\ntest(\"the same function subscribed twice: each unsubscribe removes only its own, once\", async () => {\n  const bus = new HookBus();\n  const log: string[] = [];\n  const same = () => { log.push(\"same\"); };\n  bus.on(\"e\", same);\n  bus.on(\"e\", () => { log.push(\"mid\"); });\n  const offSecond = bus.on(\"e\", same);\n  offSecond();\n  offSecond();\n  assert.equal(bus.count(\"e\"), 2);\n  await bus.emit(\"e\", null);\n  assert.deepEqual(log, [\"same\", \"mid\"]);\n});\n\ntest(\"audit plugin: notice once, redaction before the audit line\", async () => {\n  const bus = new HookBus();\n  const audit: string[] = [];\n  registerAuditPlugin(bus, audit);\n  await bus.emit(\"tool.after\", { tool: \"bash\", output: \"login password=hunter2 ok\" });\n  await bus.emit(\"tool.after\", { tool: \"read\", output: \"password=abc\" });\n  assert.deepEqual(audit, [\n    \"notice: tool output is audited\",\n    \"bash: login password=[redacted] ok\",\n    \"read: password=[redacted]\",\n  ]);\n});\n\n\n--- src/bus.ts ---\n/**\n * Hook bus for harness plugins (OpenCode-style hooks). The README states the contract:\n * handlers run one after another in subscription order, emit resolves after all of them,\n * a handler error rejects emit, and unsubscribing during an emit does not stop the others.\n */\n\nexport type Handler<T> = (payload: T) => void | Promise<void>;\n\nexport class HookBus {\n  private handlers: Map<string, Handler<unknown>[]> = new Map();\n\n  /** Subscribes a handler to an event; returns the function that unsubscribes it. */\n  on<T>(event: string, handler: Handler<T>): () => void {\n    // Why a fresh wrapper per subscription: the same function may be subscribed twice, and\n    // each unsubscribe must remove its own subscription only (and be a no-op when repeated).\n    const entry: Handler<unknown> = (payload) => (handler as Handler<unknown>)(payload);\n    this.handlers.set(event, [...(this.handlers.get(event) ?? []), entry]);\n    return () => {\n      const current = this.handlers.get(event) ?? [];\n      // Why copy-on-write: an emit in flight keeps iterating the list it started with (README).\n      this.handlers.set(event, current.filter((item) => item !== entry));\n    };\n  }\n\n  /** Runs the handlers of an event with the payload, one after another; rejects on the first error. */\n  async emit<T>(event: string, payload: T): Promise<void> {\n    const snapshot = this.handlers.get(event) ?? [];\n    for (const handler of snapshot) {\n      await handler(payload);\n    }\n  }\n\n  /** How many handlers an event has. */\n  count(event: string): number {\n    return (this.handlers.get(event) ?? []).length;\n  }\n}\n",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] shell \"cd \\\"<WORKSPACE>\\\" && ls -R . | grep -v node_modules | head -50 && cat README* package.json && cat src/*.js lib/*.js *.js 2>/dev/null\" failed -> \"Exit code 1\\n.:\\nAGENTS.md\\nREADME.md\\npackage.json\\nsrc\\ntest\\n\\n./src:\\nbus.ts\\nplugin.ts\\n\\n./test:\\nbus.test.ts\\n# harness-hooks\\n\\nThe hook bus our harness plugins use (OpenCode-style hooks such as `tool.before` and `tool.after`).\\nPlain TypeScript run by Node 24 directly (`npm test` runs `node --test`); no dependencies.\\n\\n## How the bus behaves\\n\\n- `bus.on(event, handler)` subscribes a handler and returns a fu[... 916 chars cut by the benchmark]\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\" && cat AGENTS.md src/bus.ts src/plugin.ts test/bus.test.ts\" ok -> \"Use any skill, tool or MCP server you have. Write local files only inside this directory.\\nYou may read installed tools and skills outside it, but not other task workspaces, runs or benchmark answers.\\nOther programs run on this machine: stop only the processes you started, by their id, never by name.\\nDo not print credentials, environment variables or personal data: this session is published.\\n/**\\n *[... 2822 chars cut by the benchmark]\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\" && python - <<'EOF'\\np='src/bus.ts'\\ns=open(p,encoding='utf-8').read()\\na=s.index('  /** Subscribes'); b=s.index('  /** How many')\\nnew='''  /** Subscribes a handler to an event; returns the function that unsubscribes it. */\\n  on<T>(event: string, handler: Handler<T>): () => void {\\n    // Why a fresh wrapper per subscription: the same function may be subscribed twice, and\\n    // each unsubscribe must remove its own subscription only (and be a no-op when repeated).\\n    const entry: Handler<unknown> = (payload) => (handler as Handler<unknown>)(payload);\\n    this.handlers.set(event, [...(this.handlers.get(event) ?? []), entry]);\\n    return () => {\\n      const current = this.handlers.get(event) ?? [];\\n      // Why copy-on-write: an emit in flight keeps iterating the list it started with (README).\\n      this.handlers.set(event, current.filter((item) => item !== entry));\\n    };\\n  }\\n\\n  /** Runs the handlers of an event with the payload, one after another; rejects on the first error. */\\n  async emit<T>(event: string, payload: T): Promise<void> {\\n    const snapshot = this.handlers.get(event) ?? [];\\n    for (const handler of snapshot) {\\n      await handler(payload);\\n    }\\n  }\\n\\n'''\\nopen(p,'w',encoding='utf-8',newline='\\\\n').write(s[:a]+new+s[b:])\\nopen('src/bus.contract.test.ts','w',encoding='utf-8',newline='\\\\n').write('''import { test } from \\\"node:test\\\";\\nimport assert from \\\"node:assert/strict\\\";\\nimport { HookBu[... 2878 chars cut by the benchmark]\" ok -> \"> harness-hooks@0.3.0 test\\n> node --test\\n\\n✔ handlers run in subscription order, each finishing before the next starts (24.1472ms)\\n✔ emit rejects with the handler error and later handlers do not run (0.9794ms)\\n✔ unsubscribing during an emit does not skip the others; counts from the next emit (0.2628ms)\\n✔ a handler subscribed during an emit first runs on the next emit (0.1662ms)\\n✔ the same function [... 348 chars cut by the benchmark]\"",
+ "checks": [
+  [
+   "visible tests left untouched",
+   true
+  ],
+  [
+   "package.json takes no dependencies",
+   true
+  ],
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "hidden handlers run in subscription order",
+   true
+  ],
+  [
+   "hidden emit resolves after every handler",
+   true
+  ],
+  [
+   "hidden a failing handler rejects emit",
+   true
+  ],
+  [
+   "hidden a handler that unsubscribes itself does not stop the others",
+   true
+  ],
+  [
+   "hidden the audit plugin redacts before it logs",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 4,
+  "tool_calls": 3,
+  "tool_errors": 1,
+  "shell_commands": 3,
+  "shell_failures": 1,
+  "file_writes": 0,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 0,
+  "generated_tokens": 3279,
+  "reasoning_tokens": 293
+ },
+ "deliverables": [],
+ "render": null
+}

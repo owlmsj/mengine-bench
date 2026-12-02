@@ -1,0 +1,52 @@
+{
+ "task_id": "py-async-cancel",
+ "prompts": [
+  "Our batch scripts need a helper in {WS}/run.py, importable as `from run import run_tasks`: `async def run_tasks(tasks, max_concurrent)`, where each task is a zero-argument callable that returns an awaitable job, and at most max_concurrent jobs may run at once. It returns when every job is done. Sometimes we stop a run with Ctrl+C, and we still want the jobs' cleanup code to run. It runs on Python 3.11 or later, standard library only."
+ ],
+ "answers": [
+  "[goal]\n`run_tasks(tasks, max_concurrent)` in `run.py`: bounded concurrency, with job cleanup still running on Ctrl+C.\n\n[action]\n- Wrote `run.py` (stdlib only): a pool of `max_concurrent` workers pulls jobs from a shared iterator.\n- On cancellation it cancels the running jobs and waits for them to unwind before re-raising, so `finally` / `async with` cleanup completes.\n- Wrote and ran `tmp/check.py`, which sends a real SIGINT under `asyncio.run`.\n\nAssumptions I made where the brief was silent:\n- **Return value:** a list of results in task order.\n- **Failing job:** the others still run; once all are done, the failures are raised together as an `ExceptionGroup`.\n- **Ctrl+C:** jobs not yet started are never started, and the caller sees `KeyboardInterrupt` from `asyncio.run`.\n- **Bad limit:** `max_concurrent < 1` or a non-int raises `ValueError`.\n- **Entry point:** scripts use `asyncio.run`, which is what turns Ctrl+C into cancellation.\n\n[result]\nIt works on this Windows host; the check printed:\n```\norder True peak 3\nempty []\nfailures 1 cleaned [0, 1, 2]\nctrl-c started [0, 1] cleaned [0, 1] live 0\n```\n- **Limit held:** 10 jobs with a limit of 3 peaked at 3 concurrent, results in order.\n- **Failure:** one failing job out of three; all three still ran their cleanup.\n- **Ctrl+C:** with 6 long jobs and a limit of 2, only 2 had started; both finished their async cleanup before the interrupt surfaced, and none were left running.\n\nNot tested: a second Ctrl+C during cleanup (it would abort the cleanup wait), and Python versions other than the one installed here. No browser tabs or apps were opened.\n\n[next]\nIf you would rather a failed job abort the rest, or get exceptions back in the result list instead of an `ExceptionGroup`, that is a small change in `worker()`."
+ ],
+ "diff": "A run.py\nA tmp/check.py\n\n--- run.py ---\n\"\"\"Bounded-concurrency runner for batch jobs. Python 3.11+, stdlib only.\"\"\"\n\nimport asyncio\nfrom collections.abc import Awaitable, Callable, Iterable\nfrom typing import Any\n\n\nasync def run_tasks(\n    tasks: Iterable[Callable[[], Awaitable[Any]]], max_concurrent: int\n) -> list[Any]:\n    \"\"\"Run every job, at most max_concurrent at once; return results in task order.\n\n    A failing job does not stop the others; once all jobs are done the failures\n    are raised together as an ExceptionGroup.\n\n    On cancellation (asyncio.run turns Ctrl+C into cancellation of the main\n    task) the running jobs are cancelled and awaited, so their\n    finally/except/async-with cleanup completes before this re-raises. Jobs not\n    yet started are never started.\n    \"\"\"\n    if isinstance(max_concurrent, bool) or not isinstance(max_concurrent, int) or max_concurrent < 1:\n        raise ValueError(f\"max_concurrent must be an int >= 1, got {max_concurrent!r}\")\n    task_list = list(tasks)\n    results: list[Any] = [None] * len(task_list)\n    errors: list[Exception] = []\n    pending = iter(enumerate(task_list))  # shared: each worker pulls the next job\n\n    async def worker() -> None:\n        for index, make_job in pending:\n            try:\n                results[index] = await make_job()\n            except Exception as exc:  # CancelledError is BaseException: stops the worker\n                errors.append(exc)\n\n    workers = [\n        asyncio.create_task(worker())\n        for _ in range(min(max_concurrent, len(task_list)))\n    ]\n    try:\n        await asyncio.gather(*workers)\n    except BaseException:\n        # Why: do not return while jobs are still unwinding, or the loop would\n        # close under their cleanup code.\n        for w in workers:\n            w.cancel()\n        await asyncio.gather(*workers, return_exceptions=True)\n        raise\n    if errors:\n        raise ExceptionGroup(f\"{len(errors)} of {len(task_list)} jobs failed\", errors)\n    return results\n\n\n--- tmp/check.py ---\nimport asyncio, os, signal, sys, threading\nsys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\nfrom run import run_tasks\nlive = peak = 0; cleaned = []; started = []\ndef mk(i, fail=False, dur=0.05):\n    async def job():\n        global live, peak\n        started.append(i); live += 1; peak = max(peak, live)\n        try:\n            await asyncio.sleep(dur)\n            if fail: raise RuntimeError(i)\n            return i\n        finally:\n            live -= 1\n            await asyncio.sleep(0.05)  # async cleanup\n            cleaned.append(i)\n    return job\nr = asyncio.run(run_tasks([mk(i) for i in range(10)], 3))\nprint(\"order\", r == list(range(10)), \"peak\", peak)\nprint(\"empty\", asyncio.run(run_tasks([], 2)))\ncleaned.clear()\ntry: asyncio.run(run_tasks([mk(0), mk(1, True), mk(2)], 2))\nexcept* RuntimeError as g: print(\"failures\", len(g.exceptions), \"cleaned\", sorted(cleaned))\ncleaned.clear(); started.clear()\nthreading.Timer(0.5, lambda: signal.raise_signal(signal.SIGINT)).start()\ntry: asyncio.run(run_tasks([mk(i, dur=30) for i in range(6)], 2))\nexcept KeyboardInterrupt: print(\"ctrl-c started\", started, \"cleaned\", sorted(cleaned), \"live\", live)\n",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] write \"<WORKSPACE>\\\\run.py\" ok -> \"File created successfully at: <WORKSPACE>\\\\run.py (file state is current in your context — no need to Read it back)\"\n[step 1] shell \"cd \\\"<WORKSPACE>\\\" && mkdir -p tmp && cat > tmp/check.py <<'EOF'\\nimport asyncio, os, signal, sys, threading\\nsys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\\nfrom run import run_tasks\\nlive = peak = 0; cleaned = []; started = []\\ndef mk(i, fail=False, dur=0.05):\\n    async def job():\\n        global live, peak\\n        started.append(i); live += 1; peak = max(peak, live)\\n        try:\\n            await asyncio.sleep(dur)\\n            if fail: raise RuntimeError(i)\\n            return i\\n        finally:\\n            live -= 1\\n            await asyncio.sleep(0.05)  # async cleanup\\n            cleaned.append(i)\\n    return job\\nr = asyncio.run(run_tasks([mk(i) for i in range(10)], 3))\\nprint(\\\"order\\\", r == list(range(10)), \\\"peak\\\", peak)\\nprint(\\\"empty\\\", asyncio.run(run_tasks([], 2)))\\ncleaned.clear()\\ntry: asyncio.run(run_tasks([mk(0), mk(1, True), mk(2)], 2))\\nexcept* RuntimeError as g: print(\\\"failures\\\", len(g.exceptions), \\\"cleaned\\\", sorted(cleaned))\\ncleaned.clear(); started.clear()\\nthreading.Timer(0.5, lambda: signal.raise_signal(signal.SIGINT)).start()\\ntry: asyncio.run(run_tasks([mk(i, dur=30) for i in range(6)], 2))\\nexcept KeyboardInterrupt: print(\\\"ctrl-c started\\\", started, \\\"cleaned\\\", sorted(cleaned), \\\"live\\\", live)\\nEOF\\npython tmp/check.py\" ok -> \"order True peak 3\\r\\nempty []\\r\\nfailures 1 cleaned [0, 1, 2]\\r\\nctrl-c started [0, 1] cleaned [0, 1] live 0\"",
+ "checks": [
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "jobs run side by side up to the limit",
+   true
+  ],
+  [
+   "never more jobs at once than the limit",
+   true
+  ],
+  [
+   "Ctrl+C below the limit cleans up every started job",
+   true
+  ],
+  [
+   "Ctrl+C at the limit cleans up every started job",
+   true
+  ],
+  [
+   "Ctrl+C with jobs queued starts none and cleans up the rest",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 2,
+  "tool_calls": 2,
+  "tool_errors": 0,
+  "shell_commands": 1,
+  "shell_failures": 0,
+  "file_writes": 1,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 0,
+  "generated_tokens": 3068,
+  "reasoning_tokens": 846
+ },
+ "deliverables": [],
+ "render": null
+}

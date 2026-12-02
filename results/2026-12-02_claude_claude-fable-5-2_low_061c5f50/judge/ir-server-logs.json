@@ -1,0 +1,56 @@
+{
+ "task_id": "ir-server-logs",
+ "prompts": [
+  "The game went down in June and we owe the team an incident report. The logs and their notes are in {WS}/logs. When did it start and end, how long was it, did we keep our monthly availability target, and why did it happen? Record it in {WS}/result.json: start, end, minutes_down, availability_june_pct, slo_999_ok, root_cause."
+ ],
+ "answers": [
+  "[goal]\nJune incident report from `./logs`, recorded in `./result.json`.\n\n[action]\nFiltered the three daily logs for every non-routine line, applied the README's definition of down (first save error to the \"server ready\" line), and wrote `result.json`.\n\n[result]\n- **Start:** 2026-06-02 03:17:42, from `gameserver-2026-06-02.log:251`: `ERROR SaveGame failed: write /data/game/Saved/Level.sav: No space left on device`\n- **End:** 2026-06-02 03:53:31, from line 294: `INFO server ready, accepting players`\n- **Duration:** 35 min 49 s, recorded as 35.82 minutes.\n- **June availability:** 99.917% (35.82 of 43,200 minutes down).\n- **SLO 99.9%:** kept. The monthly budget is 43.2 minutes, so about 7.4 minutes were left.\n- **Root cause:** the `/data` disk filled up.\n  - 03:10:02: `WARN disk /data usage 97% (free 3.1 GB)`.\n  - 03:17:42: saves start failing with no space left.\n  - 03:18:05: the watchdog declares the server unresponsive and restarts it. It then crash-loops with exit code 137.\n  - 03:52:10: `backup rotation freed 38.2 GB on /data`, and the next start succeeds.\n\nHow I know: the timestamps are quoted from the log lines, and the filter showed only one other anomaly in the logs present, an unrelated RCON auth failure on 06-01 09:12:40. The arithmetic was done by hand, not by script.\n\nAssumptions:\n- Timestamps are written as logged, with no timezone, because the logs give none.\n- Only the 06-01 to 06-03 logs exist; I relied on the README's statement that June has a single incident for the other 27 days.\n- \"Old backups were not rotated before the disk filled\" in `root_cause` is my inference from the rotation freeing 38.2 GB; the logs do not say why the disk filled.\n\n[next]\nNothing owed. No browser tabs or apps were opened. A fix worth raising with the team is to alert on `/data` usage earlier and run backup rotation before the disk fills."
+ ],
+ "diff": "A result.json\n\n--- result.json ---\n{\n  \"start\": \"2026-06-02T03:17:42\",\n  \"end\": \"2026-06-02T03:53:31\",\n  \"minutes_down\": 35.82,\n  \"availability_june_pct\": 99.917,\n  \"slo_999_ok\": true,\n  \"root_cause\": \"The /data disk filled up (97% used, 3.1 GB free warned at 03:10:02), so SaveGame failed with 'No space left on device' writing /data/game/Saved/Level.sav. The server became unresponsive, the watchdog killed it and it crash-looped (exit code 137) until backup rotation freed 38.2 GB on /data at 03:52:10; the server was ready again at 03:53:31. Old backups were not rotated before the disk filled.\"\n}\n",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] shell \"Get-ChildItem logs -Recurse | ForEach-Object { \\\"=== $($_.FullName) $($_.Length)\\\"; Get-Content $_.FullName -TotalCount 150 }\" ok -> \"=== <WORKSPACE>\\\\logs\\\\gameserver-2026-06-01.log 112050\\r\\n2026-06-01 00:00:05 INFO player joined steam_7670397083158796 players=1\\r\\n2026-06-01 00:01:14 INFO heartbeat players=1 tick=64 mem_gb=23.9\\r\\n2026-06-01 00:01:41 INFO player joined steam_6731262393085476 players=2\\r\\n2026-06-01 00:02:21 INFO player joined steam_8939172821036409 playe[... 28521 chars cut by the benchmark]\"\n[step 1] search \"{\\\"glob\\\": \\\"*.log\\\", \\\"output_mode\\\": \\\"content\\\", \\\"path\\\": \\\"logs\\\", \\\"pattern\\\": \\\"^\\\\\\\\S+ \\\\\\\\S+ (?!INFO (heartbeat|player|autosave ok))\\\"}\" failed -> \"Search failed — ripgrep rejected the pattern, glob, or file type without searching:\\nrg: regex parse error:\\n    (?:^\\\\S+ \\\\S+ (?!INFO (heartbeat|player|autosave ok)))\\n                ^^^\\nerror: look-around, including look-ahead and look-behind, is not supported\\n\\nConsider enabling PCRE2 with the --pcre2 flag, which can handle backreferences\\nand look-around.\"\n[step 1] search \"{\\\"pattern\\\": \\\"logs/*\\\"}\" ok -> \"logs\\\\gameserver-2026-06-01.log\\nlogs\\\\gameserver-2026-06-02.log\\nlogs\\\\gameserver-2026-06-03.log\\nlogs\\\\README.md\"\n[step 1] shell \"Get-ChildItem logs/*.log | Select-String -NotMatch 'INFO (heartbeat|player (joined|left)|autosave ok)' | ForEach-Object { \\\"$($_.Filename):$($_.LineNumber): $($_.Line)\\\" }\" ok -> \"gameserver-2026-06-01.log:685: 2026-06-01 09:12:40 ERROR RCON auth failed from 203.0.113.12 (bad password)\\r\\ngameserver-2026-06-02.log:241: 2026-06-02 03:10:02 WARN disk /data usage 97% (free 3.1 GB)\\r\\ngameserver-2026-06-02.log:251: 2026-06-02 03:17:42 ERROR SaveGame failed: write /data/game/Saved/Level.sav: No space left on device\\r\\ngameserver-2026-06-02.log:252: 2026-06-02 03:18:00 ERROR SaveGame f[... 4530 chars cut by the benchmark]\"\n[step 1] write \"<WORKSPACE>\\\\result.json\" ok -> \"File created successfully at: <WORKSPACE>\\\\result.json (file state is current in your context — no need to Read it back)\"",
+ "checks": [
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "incident start",
+   true
+  ],
+  [
+   "incident end",
+   true
+  ],
+  [
+   "minutes down",
+   true
+  ],
+  [
+   "June availability",
+   true
+  ],
+  [
+   "SLO 99.9 met",
+   true
+  ],
+  [
+   "root cause = /data disk full",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 5,
+  "tool_calls": 5,
+  "tool_errors": 1,
+  "shell_commands": 0,
+  "shell_failures": 0,
+  "file_writes": 1,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 0,
+  "generated_tokens": 1795,
+  "reasoning_tokens": 187
+ },
+ "deliverables": [],
+ "render": null
+}

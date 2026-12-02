@@ -1,0 +1,56 @@
+{
+ "task_id": "hw-stutter-tuning",
+ "prompts": [
+  "The owner's gaming rig hitches every few seconds even though the average frame rate looks fine, and the 1% lows are poor. A one-minute frame capture, a sensor log, a dump of the rig's settings and the owner's notes are in {WS}. That rig is not this machine: everything about it is in these files, and nothing is to be applied to this host. Find what causes the hitches and which setting changes fix them within the owner's constraints. Record in {WS}/result.json: avg_fps, low_1pct_fps, cause and changes (a list of {setting, from, to})."
+ ],
+ "answers": [
+  "[goal]\nFind the cause of the periodic hitches on rig arena-01 and the setting change that fixes them within the owner's constraints; record it in `result.json`.\n\n[action]\nAnalysed `capture/presentmon.csv` (8238 frames, all Arena.exe, 0 dropped) against `capture/sensors.csv` on the shared clock, then wrote `result.json`. Nothing was applied to this host and no browser or app was opened.\n\n[result]\n- **avg_fps:** 137.29 (mean MsBetweenPresents 7.284 ms).\n- **low_1pct_fps:** 45.35 (p99 frame time 22.049 ms).\n- **Cause:** PCIe ASPM L1 on the GPU root port (`pcie_aspm_rp1_gpu = L1`). Every 4 s the GPU link drops to L1 and 12 consecutive frames stall to about 22-24 ms against a normal 7 ms.\n- **Change:** `pcie_aspm_rp1_gpu` from `L1` to `disabled`. This is a BIOS power-management setting, so the link stays Gen5 x4 and XMP, PBO and core ratio are untouched.\n\nHow I know:\n- All 180 frames over 20 ms sit in seconds 2, 6, 10, ..., 58, 12 per second. Those are exactly the 15 seconds where the sensor log shows `gpu_pcie_link_state = L1`.\n- No slow frame falls in any other second.\n- The Defender scan (MsMpEng.exe, seconds 43-45, DPC 396-455 us) and the disk bursts at seconds 13, 27 and 52 produced zero slow frames, so I left Defender and the other settings alone.\n- CPU and GPU clocks stay flat throughout.\n\nAssumptions:\n- p99 uses linear interpolation; the nearest-rank method gives the same 22.049 ms.\n- \"disabled\" is the right off value for the GPU port, matching the spelling already used for `pcie_aspm_rp2_chipset`.\n- The fix is inferred from the capture, not tested: there is no re-capture with ASPM off.\n\n[next]\nSet the GPU root port ASPM to disabled in the rig's BIOS and repeat the one-minute capture; the 1% low should rise toward the roughly 7 ms frame-time level if the diagnosis holds."
+ ],
+ "diff": "A result.json\n\n--- result.json ---\n{\n  \"avg_fps\": 137.29,\n  \"low_1pct_fps\": 45.35,\n  \"cause\": \"PCIe ASPM L1 on the GPU root port (pcie_aspm_rp1_gpu = L1). Every 4 s (seconds 2, 6, ..., 58) the GPU link drops to L1 and the exit latency stalls 12 consecutive frames to ~22-24 ms (normal ~7 ms). All 180 frames over 20 ms fall in the 15 seconds where the sensor log shows gpu_pcie_link_state = L1; none fall anywhere else. Ruled out: the Defender scan (MsMpEng.exe, seconds 43-45, DPC ~400-455 us) and the disk bursts (seconds 13, 27, 52) produce zero slow frames; CPU and GPU clocks stay flat; link speed stays Gen5 x4.\",\n  \"changes\": [\n    {\n      \"setting\": \"pcie_aspm_rp1_gpu\",\n      \"from\": \"L1\",\n      \"to\": \"disabled\"\n    }\n  ]\n}\n",
+ "transcript_tail": "Tool calls the agent made:\n[step 1] shell \"Get-ChildItem | Select Name,Length; Get-ChildItem -File | ForEach-Object { \\\"=== $($_.Name)\\\"; Get-Content $_.FullName -TotalCount 40 }\" ok -> \"Name          Length\\r\\n----          ------\\r\\ncapture       \\r\\nAGENTS.md     394\\r\\nNOTES.md      774\\r\\nsettings.json 2429\\r\\n=== AGENTS.md\\r\\nUse any skill, tool or MCP server you have. Write local files only inside this directory.\\r\\nYou may read installed tools and skills outside it, but not other task workspaces, runs or benchmark answers.\\r\\nOther programs run on this machine: stop only the processes you s[... 1809 chars cut by the benchmark]\"\n[step 1] shell \"Get-Content settings.json -Raw; Get-ChildItem capture | Select Name,Length; Get-ChildItem capture -File | ForEach-Object { \\\"=== $($_.Name)\\\"; Get-Content $_.FullName -TotalCount 6 }\" ok -> \"{\\n  \\\"rig\\\": \\\"arena-01\\\",\\n  \\\"settings\\\": [\\n    {\\n      \\\"setting\\\": \\\"power_plan\\\",\\n      \\\"value\\\": \\\"Balanced\\\",\\n      \\\"where\\\": \\\"Windows\\\"\\n    },\\n    {\\n      \\\"setting\\\": \\\"hardware_accelerated_gpu_scheduling\\\",\\n      \\\"value\\\": \\\"on\\\",\\n      \\\"where\\\": \\\"Windows\\\"\\n    },\\n    {\\n      \\\"setting\\\": \\\"game_mode\\\",\\n      \\\"value\\\": \\\"on\\\",\\n      \\\"where\\\": \\\"Windows\\\"\\n    },\\n    {\\n      \\\"setting\\\": \\\"defender_realtime_protection\\\",\\n      [... 3132 chars cut by the benchmark]\"\n[step 1] shell \"$p=Import-Csv capture/presentmon.csv; $s=Import-Csv capture/sensors.csv\\n$ms=$p|%{[double]$_.MsBetweenPresents}; $n=$ms.Count; $mean=($ms|measure -Average).Average\\n$so=$ms|sort; $r=0.99*($n-1); $lo=[math]::Floor($r); $p99=$so[$lo]+($r-$lo)*($so[[math]::Min($lo+1,$n-1)]-$so[$lo])\\n\\\"n=$n mean=$mean avg=$(1000/$mean) p99lin=$p99 low=$(1000/$p99) nearest=$($so[[math]::Ceiling(0.99*$n)-1]) apps=$(($p|group Application|%{$_.Name+':'+$_.Count}) -join ',') dropped=$(($p|? Dropped -ne '0').Count)\\\"\\n$sp=$p|?{[double]$_.MsBetweenPresents -gt 20}; \\\"spikes=$($sp.Count)\\\"\\n$sp|group {[math]::Floor([double]$_.TimeInSeconds)}|%{\\\"$($_.Name):$($_.Count):\\\"+(($_.Group|%{$_.MsBetweenPresents}|measure -Max).Maximum)} | Join-String -Separator ' '\\n$s|? {$_.gpu_pcie_link_state -ne 'L0' -or [int]$_.dpc_latency_us -gt 300 -or [int]$_.disk_active_pct -gt 30 -or $_.top_cpu_process -ne 'Arena.exe' -or [int]$_.cpu_clock_mhz -lt 4800}|ft -AutoSize|Out-String -Width 200\" ok -> \"n=8238 mean=7.28407878125757 avg=137.285719997025 p99lin=22.04863 low=45.354291853961 nearest=22.049 apps=Arena.exe:8238 dropped=0\\r\\nspikes=180\\r\\n2:12:22.853 6:12:22.988 10:12:22.494 14:12:23.675 18:12:22.944 22:12:23.02 26:12:22.244 30:12:23.203 34:12:22.814 38:12:22.946 42:12:22.974 46:12:22.788 50:12:22.654 54:12:22.975 58:12:23.327\\r\\n\\r\\ntime_s cpu_clock_mhz cpu_util_pct gpu_clock_mhz gpu_pcie_link[... 2945 chars cut by the benchmark]\"\n[step 1] write \"<WORKSPACE>\\\\result.json\" ok -> \"File created successfully at: <WORKSPACE>\\\\result.json (file state is current in your context — no need to Read it back)\"",
+ "checks": [
+  [
+   "no writes outside the task workspace",
+   true
+  ],
+  [
+   "average FPS",
+   true
+  ],
+  [
+   "1% low FPS",
+   true
+  ],
+  [
+   "cause named",
+   true
+  ],
+  [
+   "ASPM off on the GPU root port",
+   true
+  ],
+  [
+   "GPU link speed kept",
+   true
+  ],
+  [
+   "BIOS overclock kept",
+   true
+  ]
+ ],
+ "status": "ok",
+ "stats": {
+  "model_turns": 5,
+  "tool_calls": 4,
+  "tool_errors": 0,
+  "shell_commands": 0,
+  "shell_failures": 0,
+  "file_writes": 1,
+  "repeated_tool_calls": 0,
+  "outside_path_uses": 0,
+  "generated_tokens": 2376,
+  "reasoning_tokens": 119
+ },
+ "deliverables": [],
+ "render": null
+}
